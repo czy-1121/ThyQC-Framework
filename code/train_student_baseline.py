@@ -11,7 +11,7 @@ from torch.utils.data import DataLoader
 from transformers import AutoProcessor
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import train_thyroid_internvl_student_kgkd_v1_22_20260718 as base
+import train_student_kgkd as base
 
 
 TASKS = base.TASKS

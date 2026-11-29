@@ -17,7 +17,7 @@ CODE_ROOT = ROOT / "code"
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-import run_student_gt_qdm_ablation_20260809 as thyqc
+import run_gt_qdm_ablation as thyqc
 
 
 def flatten_probs(probabilities):

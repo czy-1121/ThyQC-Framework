@@ -1,9 +1,8 @@
-"""Build sample-specific rationale-generation supervision from the original ThyQC RAG."""
+"""Build rationale-generation SFT from local physician-authored explanations."""
 from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import json
 from collections import Counter
 from pathlib import Path
@@ -18,7 +17,6 @@ from generate_teacher_structured_rationales import (
     rationale_words,
     retrieve_rag_entries,
     summarize_low_level_information,
-    validate_rationale,
 )
 
 
@@ -98,206 +96,6 @@ def read_jsonl(path):
                 yield json.loads(line)
 
 
-def stable_choice(sample_id, task, values):
-    digest = hashlib.sha256(f"{sample_id}|{task}".encode()).digest()
-    return values[int.from_bytes(digest[:4], "big") % len(values)]
-
-
-def derived_observations(states, metrics):
-    defect = states["primary_defect"]
-    if defect == "severe_artifact":
-        observations = ["severe_artifact_pattern", "anatomy_not_assessable"]
-        if metrics.get("bright_ratio", 0) > 0.20 or metrics.get("dark_ratio", 0) > 0.35:
-            observations.append("no_signal_or_bright_screen")
-        return observations
-    if defect == "target_incomplete":
-        return ["thyroid_region_partly_visible", "incomplete_target_coverage"]
-    if defect == "thyroid_not_visible":
-        return ["no_reliable_thyroid_parenchyma", "weak_or_absent_yolo_support"]
-    return ["thyroid_region_visible", "target_complete", "usable_keyframe"]
-
-
-def metric_descriptor(metrics, sample_id, task):
-    brightness = float(metrics.get("brightness_mean", 0.5))
-    contrast = float(metrics.get("contrast_std", 0.2))
-    gradient = float(metrics.get("gradient_mean", 0.07))
-    det_count = int(metrics.get("det_count", 0) or 0)
-    max_conf = float(metrics.get("max_conf", 0.0) or 0.0)
-    visual_choices = []
-    if brightness < 0.30:
-        visual_choices += ["relatively dark field", "reduced overall brightness"]
-    elif brightness > 0.68:
-        visual_choices += ["bright-dominant field", "elevated overall brightness"]
-    else:
-        visual_choices += ["mid-range brightness", "balanced overall brightness"]
-    if contrast < 0.16:
-        visual_choices += ["narrow grayscale contrast", "weak intensity separation"]
-    elif contrast > 0.29:
-        visual_choices += ["strong intensity variation", "broad grayscale variation"]
-    else:
-        visual_choices += ["moderate grayscale contrast", "distributed tissue contrast"]
-    if gradient < 0.035:
-        visual_choices += ["weak local gradients", "soft local edge definition"]
-    elif gradient > 0.11:
-        visual_choices += ["pronounced local edges", "strong local edge variation"]
-    else:
-        visual_choices += ["moderate local gradients", "preserved local edge variation"]
-
-    detector_choices = []
-    if det_count:
-        strength = "strong" if max_conf >= 0.70 else "weak"
-        detector_choices += [
-            f"{strength} detector support across {det_count} frames",
-            f"thyroid-region support in {det_count} sampled frames",
-        ]
-    else:
-        detector_choices += [
-            "no detector-supported thyroid region",
-            "missing detector support across sampled frames",
-        ]
-
-    if task == "image_usability":
-        choices = visual_choices
-    elif task in {"structure_visibility", "keyframe_status"}:
-        choices = detector_choices
-    elif task == "primary_defect":
-        choices = visual_choices + detector_choices
-    else:
-        choices = detector_choices + visual_choices
-    return stable_choice(sample_id, task, choices)
-
-
-RATIONALE_BANK = {
-    "image_usability": {
-        "acceptable": [
-            "Tissue texture remains discernible with {metric}",
-            "Fine anatomical detail remains readable under {metric}",
-            "The sampled frames preserve interpretable tissue detail and {metric}",
-            "Visible anatomy retains coherent texture despite {metric}",
-        ],
-        "limited": [
-            "Fine tissue detail is reduced by {metric}",
-            "Uneven image characteristics weaken detail while anatomy remains interpretable",
-            "Frame quality varies and {metric} reduces fine-detail confidence",
-            "Anatomy remains readable although {metric} lowers visual clarity",
-        ],
-        "unacceptable": [
-            "Display corruption and {metric} obscure assessable tissue detail",
-            "Severe field distortion prevents reliable anatomical interpretation across frames",
-            "Signal failure dominates the contact sheet and hides tissue detail",
-            "Broad visual corruption overwhelms anatomy despite {metric}",
-        ],
-    },
-    "structure_visibility": {
-        "adequate": [
-            "Thyroid parenchyma and margins remain traceable across sampled frames",
-            "Target boundaries and surrounding context remain continuously represented",
-            "Reliable thyroid tissue is visible with complete field coverage",
-            "Gland margins remain identifiable across the sampled sequence",
-        ],
-        "partial": [
-            "A lateral thyroid boundary exits the field in several frames",
-            "Only part of the thyroid extent remains traceable across frames",
-            "Visible parenchyma persists while one target margin is cut off",
-            "Target tissue is present but field coverage misses a boundary",
-        ],
-        "absent": [
-            "No reliable thyroid parenchyma or margin is identifiable across frames",
-            "The imaged field lacks recognizable thyroid tissue and boundary context",
-            "Expected gland texture cannot be separated from surrounding structures",
-            "No detector-supported thyroid region can be confirmed in the field",
-        ],
-        "uncertain": [
-            "Variable signal and {metric} prevent confident thyroid margin tracing",
-            "Anatomical support is inconsistent and target boundaries remain unreliable",
-            "Field corruption obscures the tissue needed for confident localization",
-            "Weak regional support prevents consistent gland identification across frames",
-        ],
-    },
-    "keyframe_status": {
-        "yes": [
-            "A stable frame preserves complete target coverage and surrounding context",
-            "One sampled frame clearly represents the full thyroid field",
-            "Cross-frame stability supports a representative view with complete boundaries",
-            "The sequence contains a stable view retaining the entire target",
-        ],
-        "candidate": [
-            "Target tissue remains visible but coverage varies across sampled frames",
-            "A potentially representative frame still omits part of one boundary",
-            "Frame stability is present while target completeness remains inconsistent",
-            "The best sampled view retains anatomy but lacks complete field context",
-        ],
-        "no": [
-            "No sampled frame retains stable anatomy with representative target coverage",
-            "Cross-frame corruption prevents selection of a reliable representative view",
-            "The sequence lacks a frame combining stable signal and complete context",
-            "No frame consistently preserves identifiable thyroid tissue and boundaries",
-        ],
-    },
-    "primary_defect": {
-        "none": [
-            "No dominant corruption or coverage loss is evident across frames",
-            "The sequence shows no major acquisition problem affecting target assessment",
-            "Target coverage and signal remain free of a dominant visual failure",
-            "No single image defect materially obscures the thyroid field",
-        ],
-        "severe_artifact": [
-            "Signal dropout and field corruption dominate the visible anatomy",
-            "Broad display distortion obscures tissue across the sampled frames",
-            "Severe visual corruption is the main limitation within the field",
-            "Field-wide signal failure prevents reliable thyroid assessment",
-        ],
-        "thyroid_not_visible": [
-            "Expected thyroid parenchyma is not identifiable within the imaged region",
-            "The field shows no reliable gland texture or supporting margins",
-            "Visible anatomy does not contain a confirmable thyroid target",
-            "Lack of regional support prevents localization of thyroid tissue",
-        ],
-        "target_incomplete": [
-            "A thyroid boundary remains cut off at the field edge",
-            "Missing lateral coverage is the dominant acquisition limitation",
-            "The visible target is truncated before its full extent appears",
-            "Incomplete field coverage omits part of the thyroid margin",
-        ],
-    },
-    "recommended_action": {
-        "hold": [
-            "Current stable coverage can be retained without additional image acquisition",
-            "Existing frames already preserve the necessary target and field context",
-            "The acquired sequence provides sufficient anatomy for continued quality review",
-            "No additional coverage is needed to preserve interpretable thyroid evidence",
-        ],
-        "repeat_acquisition": [
-            "Fresh imaging should restore interpretable signal and stable anatomical coverage",
-            "A new acquisition should replace the corrupted field with readable anatomy",
-            "Reimaging should recover stable signal before target coverage is reassessed",
-            "New frames are needed to restore interpretable tissue and boundary evidence",
-        ],
-        "reacquire_target": [
-            "New target localization should place identifiable thyroid tissue within the field",
-            "Fresh localization is needed to recover gland tissue and surrounding context",
-            "A new field should capture recognizable thyroid parenchyma and margins",
-            "Targeted reacquisition should restore a confirmable thyroid region",
-        ],
-        "adjust_angle_and_rescan": [
-            "Additional angled coverage should recover the missing thyroid boundary",
-            "A changed viewing angle should include the omitted target extent",
-            "Expanded field coverage is needed to restore the truncated margin",
-            "Angle adjustment should capture the missing lateral thyroid context",
-        ],
-    },
-}
-
-
-def build_rationale(sample_id, states, metrics):
-    rationale = {}
-    for task in TASKS:
-        template = stable_choice(sample_id, task, RATIONALE_BANK[task][states[task]])
-        metric = metric_descriptor(metrics, sample_id, task)
-        rationale[task] = template.format(metric=metric)
-    return validate_rationale(rationale, states)
-
-
 def resolve_rag_supervision(states, metrics, archived=None):
     """Prefer the original sample-level ThyQC RAG record; derive only if absent."""
     archived = archived or {}
@@ -326,8 +124,28 @@ def manifest_index(path):
     return index
 
 
-def build_rows(csv_path, manifest_path, rag_evidence_path="", action_review_path=""):
+def physician_rationale_index(path):
+    index = {}
+    for row in read_jsonl(path):
+        aliases = [(key, str(row.get(key) or "").strip()) for key in ("review_id", "sample_id", "segment_id")]
+        identity = next((alias for alias in aliases if alias[1]), None)
+        if identity is None:
+            raise ValueError("A physician rationale row is missing review_id, sample_id or segment_id")
+        if identity in index:
+            raise ValueError(f"Duplicate physician rationale for {identity[0]}={identity[1]}")
+        rationale = row.get("target_rationale")
+        if not isinstance(rationale, dict):
+            raise ValueError(f"Missing target_rationale for {identity[0]}={identity[1]}")
+        missing = [task for task in TASKS if not isinstance(rationale.get(task), str) or not rationale[task].strip()]
+        if missing:
+            raise ValueError(f"Missing physician rationale for {identity[0]}={identity[1]}: {', '.join(missing)}")
+        index[identity] = {task: rationale[task] for task in TASKS}
+    return index
+
+
+def build_rows(csv_path, manifest_path, rag_evidence_path="", action_review_path="", *, doctor_rationales_path):
     manifest = manifest_index(manifest_path)
+    physician_rationales = physician_rationale_index(doctor_rationales_path)
     historical_rag = rag_evidence_index(rag_evidence_path)
     action_reviews = action_review_index(action_review_path)
     rag_by_id = {entry["id"]: entry for entry in RAG_KNOWLEDGE}
@@ -337,7 +155,18 @@ def build_rows(csv_path, manifest_path, rag_evidence_path="", action_review_path
             image_row = manifest.get(source["review_id"]) or manifest.get(source["sample_id"])
             if not image_row:
                 raise KeyError(f"missing image for {source['review_id']}")
-            image_path = image_row.get("contact_sheet") or source.get("contact_sheet")
+            aliases = (
+                ("review_id", source.get("review_id")), ("sample_id", source.get("sample_id")),
+                ("segment_id", image_row.get("segment_id")), ("sample_id", image_row.get("sample_id")),
+            )
+            keys = [(kind, str(value).strip()) for kind, value in aliases if value]
+            rationale = next((physician_rationales[key] for key in keys if key in physician_rationales), None)
+            if rationale is None:
+                raise ValueError(f"Missing physician rationale for review {source['review_id']!r}")
+            image_path = (image_row.get("contact_sheet") or source.get("contact_sheet")
+                          or (image_row.get("input_paths") or [None])[0])
+            if not image_path:
+                raise ValueError(f"Missing window image path for review {source['review_id']!r}")
             states, label_provenance = resolve_adjudicated_states(
                 source, action_reviews.get(source["sample_id"])
             )
@@ -356,7 +185,6 @@ def build_rows(csv_path, manifest_path, rag_evidence_path="", action_review_path
             rag_entries = [rag_by_id[rule_id] for rule_id in rule_ids if rule_id in rag_by_id]
             low_summary = summarize_low_level_information(metrics)
             sample_id = source["sample_id"]
-            rationale = build_rationale(sample_id, states, metrics)
             rows.append({
                 "review_id": source["review_id"],
                 "sample_id": sample_id,
@@ -371,7 +199,8 @@ def build_rows(csv_path, manifest_path, rag_evidence_path="", action_review_path
                 "user_prompt": prompt(states, low_summary, rag_entries, observations),
                 "target_rationale": rationale,
                 "target_json": json.dumps([rationale[task] for task in TASKS], ensure_ascii=False),
-                "supervision_provenance": (
+                "supervision_provenance": "physician_authored_rationale",
+                "prompt_provenance": (
                     "archived_original_thyqc_rag_plus_objective_visual_metrics"
                     if archived else
                     "original_thyqc_rag_vocabulary_fallback_plus_objective_visual_metrics"
@@ -403,6 +232,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--csv", required=True)
     parser.add_argument("--manifest", required=True)
+    parser.add_argument("--doctor-rationales-jsonl", required=True)
     parser.add_argument("--rag-evidence-jsonl", default="")
     parser.add_argument("--action-review-csv", default="")
     parser.add_argument("--out", required=True)
@@ -413,6 +243,7 @@ def main():
         args.manifest,
         args.rag_evidence_jsonl,
         args.action_review_csv,
+        doctor_rationales_path=args.doctor_rationales_jsonl,
     )
     output = Path(args.out)
     output.parent.mkdir(parents=True, exist_ok=True)

@@ -15,12 +15,12 @@ venv/
 !/data/synthetic/README.md
 /outputs/
 /checkpoints/
-/results/*
-!/results/metrics_summary.csv
+/results/
+/models/
+/weights/
 /formal_recheck/
 *.jsonl
 *.pt
-!/weights/thyqc/seed4[123]_backbone_state.pt
 *.pth
 *.safetensors
 *.dcm

@@ -280,9 +280,7 @@ class InternVLQCClassifier(nn.Module):
         )
         self.backbone.config.use_cache = False
         self.backbone.img_context_token_id = None
-        vision_module = getattr(self.backbone, "vision_model", None) or getattr(self.backbone, "vision_tower", None)
-        for param in vision_module.parameters():
-            param.requires_grad = False
+        self.backbone.requires_grad_(False)
         hidden = self.backbone.language_model.config.hidden_size
         lora = LoraConfig(
             r=lora_rank,
@@ -477,9 +475,7 @@ def write_metrics_csv(path, metrics):
 
 
 def trainable_state_dict(model):
-    # Save every actually trainable tensor. InternVL keeps the multi-modal
-    # projector trainable in addition to LoRA and classifier heads; omitting it
-    # makes reloaded checkpoints fail even when in-memory evaluation is strong.
+    # Save the LoRA and task-head parameters enabled for this training stage.
     state = model.state_dict()
     keep = {}
     for name, param in model.named_parameters():

@@ -8,7 +8,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "code"))
-from run_student_gt_qdm_ablation_20260809 import TASKS
+from run_gt_qdm_ablation import TASKS
 
 
 def write_jsonl(path, records):
@@ -28,7 +28,8 @@ def make_fixture(out):
         "Move the synthetic target toward the center",
     )
     manifest, teachers, cache, features, labels = [], [], [], [], []
-    for i, split in enumerate(("train", "train", "val", "val", "test", "test")):
+    doctor_labels, doctor_rationales = [], []
+    for i, split in enumerate(("train", "train", "train", "val", "val", "test", "test")):
         sample_id = f"SYNTHETIC_{i:02d}"
         frame_paths = []
         sheet = Image.new("RGB", (384, 64), "black")
@@ -53,23 +54,36 @@ def make_fixture(out):
                    for value in classes}
             for task, classes in TASKS.items()
         }
+        review_id = f"SYNTHETIC_REVIEW_{i:02d}"
+        is_pseudo = i == 2
         manifest.append({
             "sample_id": sample_id,
-            "review_id": f"SYNTHETIC_REVIEW_{i:02d}",
+            "review_id": review_id,
             "input_paths": paths,
             "student_label": states,
             "student_training": {"split": split},
-            "label_source": "doctor_gold_synthetic",
+            "label_source": "teacher_pseudo_synthetic" if is_pseudo else "doctor_gold_synthetic",
         })
+        explanations = {
+            task: f"{text} in panel {i + 1}."
+            for task, text in zip(TASKS, rationale_text)
+        }
         teachers.append({
             "sample_id": sample_id,
             "teacher_probabilities": teacher_probs,
             "teacher_knowledge_usable": True,
-            "structured_rationale": {
-                task: f"{text} in panel {i + 1}."
-                for task, text in zip(TASKS, rationale_text)
-            },
+            "structured_rationale": explanations,
         })
+        if split == "train" and not is_pseudo:
+            doctor_labels.append({
+                "sample_id": sample_id,
+                "review_id": review_id,
+                **{f"doctor_{task}": value for task, value in states.items()},
+            })
+            doctor_rationales.append({
+                "review_id": review_id,
+                "target_rationale": explanations,
+            })
         for j, image in enumerate(paths):
             confidence = 0.50 + 0.05 * j
             predictions = {
@@ -86,6 +100,11 @@ def make_fixture(out):
 
     write_jsonl(out / "manifest.jsonl", manifest)
     write_jsonl(out / "teacher_package.jsonl", teachers)
+    write_jsonl(out / "doctor_rationales.jsonl", doctor_rationales)
+    with (out / "doctor_labels.csv").open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=["sample_id", "review_id", *(f"doctor_{task}" for task in TASKS)])
+        writer.writeheader()
+        writer.writerows(doctor_labels)
     write_jsonl(out / "student_image_prob_cache.jsonl", cache)
     for seed in (41, 42, 43):
         write_jsonl(out / f"seed{seed}_public_features.jsonl", features)

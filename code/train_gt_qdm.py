@@ -15,7 +15,7 @@ import torch.nn.functional as F
 _CODE_ROOT = os.environ.get("THYQC_CODE_ROOT", str(Path(__file__).resolve().parent))
 if _CODE_ROOT not in sys.path:
     sys.path.insert(0, _CODE_ROOT)
-import run_student_gt_qdm_ablation_20260809 as old
+import run_gt_qdm_ablation as old
 
 from g2d_uot_core import (clinical_relation_cost_matrix, flatten_task_probs,
                           load_semantic_cost_bank, lookup_sample_semantic_costs,
@@ -116,8 +116,9 @@ def run():
 
     old.set_seed(args.seed)
     out = Path(args.out_dir); out.mkdir(parents=True, exist_ok=True)
-    rows = old.deduplicate_rows([r for r in old.read_jsonl(args.manifest) if str(r.get("label_source", "")).startswith("doctor_gold")])
-    splits = {s: [r for r in rows if r.get("student_training", {}).get("split") == s] for s in ("train", "val", "test")}
+    splits = old.load_gt_qdm_splits(args.manifest)
+    training_pseudo_count = sum(str(row["label_source"]).strip().lower().startswith("teacher")
+                                for row in splits["train"])
     if args.semantic_cost_mode == "bank":
         if not args.semantic_cost_bank:
             ap.error("--semantic-cost-bank is required in bank mode; use the stage 1 probability rationale bank")
@@ -142,6 +143,7 @@ def run():
         data[name] = (x, y, source, meta, semantic_costs[name]); teacher_hits[name] = hits
     print(json.dumps({"event": "loaded", "method": "ThyQC_G2D_UOT_GT_QDM", "seed": args.seed,
         "splits": {k: len(v) for k, v in splits.items()}, "teacher_hits": teacher_hits,
+        "training_pseudo_count": training_pseudo_count,
         "input_shape": list(data["train"][0].shape), "source_probability_stage": "raw_pre_KG_projection"}), flush=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -200,7 +202,7 @@ def run():
     (out / "history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
     config = {**vars(args), "method": "ThyQC_G2D_UOT", "architecture": model.architecture,
         "input": "window probability baseline + 4 ordered sparse-frame probabilities for the GRU",
-        "optimization_objective": "physician CE on residual-corrected logits",
+        "optimization_objective": "weighted CE on residual-corrected logits with physician and teacher pseudo-labels",
         "frozen_window_distillation": window_diagnostics,
         "reasoning_state_loss": False, "independent_chain_loss": False, "independent_kg_loss": False,
         "inference_kg_projection": False, "teacher_source_mass": "raw pre-projection five-task probabilities",
@@ -209,7 +211,8 @@ def run():
         "sinkhorn_solver": "transport work + marginal generalized-KL relaxation - entropy regularization",
         "window_uot_diagnostic": ("batch mean of transport work" if args.uot_loss_mode == "transport"
                                   else "full entropic UOT objective"),
-        "teacher_hits": teacher_hits, "best_epoch_by_validation": best_epoch}
+        "teacher_hits": teacher_hits, "training_pseudo_count": training_pseudo_count,
+        "best_epoch_by_validation": best_epoch}
     (out / "run_config.json").write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
     result = {"event": "done", "best_epoch": best_epoch, "best_val_mean_macro_f1": best_score,
               "test_evaluated": False, "out_dir": str(out)}

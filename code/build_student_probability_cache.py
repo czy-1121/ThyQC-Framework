@@ -13,8 +13,8 @@ from PIL import Image
 from transformers import AutoProcessor
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import run_student_gt_qdm_ablation_20260809 as temporal
-import train_thyroid_internvl_student_kgkd_v1_22_20260718 as base
+import run_gt_qdm_ablation as temporal
+import train_student_kgkd as base
 
 
 @torch.no_grad()
@@ -29,11 +29,10 @@ def run():
     args = parser.parse_args()
 
     base.set_seed(args.seed)
-    rows = temporal.deduplicate_rows([
-        row for row in temporal.read_jsonl(args.manifest)
-        if str(row.get("label_source", "")).startswith("doctor_gold")
-    ])
-    image_paths = sorted({path for row in rows for path in row["input_paths"]})
+    splits = temporal.load_gt_qdm_splits(args.manifest)
+    image_paths = sorted({
+        path for rows in splits.values() for row in rows for path in temporal.gt_qdm_input_paths(row)
+    })
     processor = AutoProcessor.from_pretrained(args.model_path, trust_remote_code=True)
     processor.tokenizer.padding_side = "left"
     model = base.InternVLQCClassifier(

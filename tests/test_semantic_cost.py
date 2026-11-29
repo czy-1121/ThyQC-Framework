@@ -8,7 +8,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 import torch.nn.functional as F
@@ -22,7 +22,7 @@ from g2d_uot_core import (probability_conditioned_semantic_cost,
 
 class SemanticCostTest(unittest.TestCase):
     def test_temporal_head_adds_residual_from_four_frames(self):
-        from run_student_gt_qdm_ablation_20260809 import ResidualTemporalHead, TASKS, split_flat_probs
+        from run_gt_qdm_ablation import ResidualTemporalHead, TASKS, split_flat_probs
 
         generator = torch.Generator().manual_seed(23)
         window = {task: torch.rand(2, len(classes), generator=generator) for task, classes in TASKS.items()}
@@ -97,7 +97,7 @@ class SemanticCostTest(unittest.TestCase):
         self.assertGreater(float(target.grad.norm()), 0.0)
 
     def test_teacher_package_uses_real_task_texts_and_reports_missing_task(self):
-        from train_g2d_uot_thyqc_20260919 import TASKS, load_teacher_rationale_bank, rationale_lookup
+        from train_g2d_uot import TASKS, load_teacher_rationale_bank, rationale_lookup
 
         rationales = {task: f"Synthetic observation {i}" for i, task in enumerate(TASKS)}
         package = {
@@ -126,7 +126,7 @@ class SemanticCostTest(unittest.TestCase):
                 rationale_lookup({"sample_id": "SYNTHETIC_NO_MATCH"}, bank)
 
     def test_synthetic_stage1_cache_passes_stage2_validation_and_trains(self):
-        import train_g2d_uot_thyqc_20260919 as stage1
+        import train_g2d_uot as stage1
         from g2d_uot_core import SEMANTIC_COST_BANK_FILENAME, load_semantic_cost_bank
 
         class SyntheticEncoder(torch.nn.Module):
@@ -194,7 +194,7 @@ class SemanticCostTest(unittest.TestCase):
 
             bank_path = stage1_out / SEMANTIC_COST_BANK_FILENAME
             cost_bank = load_semantic_cost_bank(bank_path, stage1.TASKS)
-            self.assertEqual(len(cost_bank), 12)
+            self.assertEqual(len(cost_bank), 2 * len(packages))
             self.assertFalse(torch.equal(cost_bank["SYNTHETIC_00"], cost_bank["SYNTHETIC_01"]))
             teacher_bank = stage1.clean.load_teacher_probability_bank(teacher)
             self.assertEqual(teacher_bank["SYNTHETIC_00"]["probs"],
@@ -205,6 +205,12 @@ class SemanticCostTest(unittest.TestCase):
             )
             first = rows[0]
             self.assertNotEqual(first["semantic_teacher_probs"], first["uot_targets"])
+            aligned, _ = stage1.load_manifest_with_raw_teacher(
+                manifest, teacher_bank, rationale_bank, teacher_on_physician=True,
+                prob_teacher_on_physician=True, require_teacher_rationales=True,
+            )
+            self.assertEqual(aligned[0]["uot_targets"], first["semantic_teacher_probs"])
+            self.assertEqual(aligned[0]["soft_targets"], first["semantic_teacher_probs"])
             _, pure = stage1.attach_sample_semantic_costs([first], model, tokenizer, 2.0, "probability")
             torch.testing.assert_close(pure[0], cost_bank["SYNTHETIC_00"])
             task = list(stage1.TASKS)[-1]
@@ -221,7 +227,8 @@ class SemanticCostTest(unittest.TestCase):
 
             training_dir = Path(temp) / "stage1_training"
             train_cli = cli[:-1] + ["--out-dir", str(training_dir), "--epochs", "1",
-                                    "--samples-per-epoch", "2", "--batch-size", "2", "--validation-only"]
+                                    "--samples-per-epoch", "2", "--batch-size", "2", "--validation-only",
+                                    "--teacher-on-physician", "--prob-teacher-on-physician"]
             with (patch.object(sys, "argv", train_cli),
                   patch.object(stage1.AutoProcessor, "from_pretrained",
                                return_value=SimpleNamespace(tokenizer=tokenizer)),
@@ -237,14 +244,39 @@ class SemanticCostTest(unittest.TestCase):
             self.assertNotIn("train_cls", row)
             self.assertAlmostEqual(row["train_loss"], 0.06 * row["train_prob"] + 1.8 * row["train_g2d_uot"])
 
+            import build_student_probability_cache as cache_builder
+            from run_gt_qdm_ablation import flatten_probs, load_prob_cache
+
+            cache_path = Path(temp) / "built_probability_cache.jsonl"
+            fake_processor = MagicMock(image_token="<image>")
+            fake_processor.side_effect = lambda **batch: {
+                key: torch.zeros(len(batch["images"]), 1) for key in ("input_ids", "attention_mask", "pixel_values")
+            }
+            fake_student = MagicMock()
+            fake_student.cuda.return_value.eval.return_value = fake_student
+            fake_student.side_effect = lambda batch: {
+                task: torch.arange(len(classes)).expand(len(batch["input_ids"]), -1)
+                for task, classes in stage1.TASKS.items()
+            }
+            with (patch.object(sys, "argv", ["cache", "--model-path", "synthetic-encoder",
+                                            "--checkpoint", str(training_dir / "best_trainable_state.pt"),
+                                            "--manifest", str(manifest), "--out", str(cache_path)]),
+                  patch.object(cache_builder.AutoProcessor, "from_pretrained", return_value=fake_processor),
+                  patch.object(cache_builder.base, "InternVLQCClassifier", return_value=fake_student),
+                  patch.object(cache_builder.base, "load_trainable_state", return_value={}),
+                  redirect_stdout(io.StringIO())):
+                cache_builder.run()
+            image_probs = load_prob_cache(cache_path)
+            self.assertEqual(set(image_probs), {p for row in stage1.clean.read_jsonl(manifest) for p in row["input_paths"]})
+
             stage2_out = Path(temp) / "seed42" / "gt_qdm"
             stage2_cli = [
-                sys.executable, str(ROOT / "code" / "train_g2d_uot_gt_qdm_seed42_20260919.py"),
-                "--manifest", str(manifest), "--prob-cache", str(fixture / "student_image_prob_cache.jsonl"),
+                sys.executable, str(ROOT / "code" / "train_gt_qdm.py"),
+                "--manifest", str(manifest), "--prob-cache", str(cache_path),
                 "--teacher-jsonl", str(teacher), "--out-dir", str(stage2_out), "--epochs", "1",
                 "--semantic-cost-mode", "bank", "--validation-only", "--semantic-cost-bank",
             ]
-            from train_g2d_uot_gt_qdm_seed42_20260919 import run as run_stage2
+            from train_gt_qdm import run as run_stage2
 
             original_step = torch.optim.AdamW.step
             updates = []
@@ -263,14 +295,12 @@ class SemanticCostTest(unittest.TestCase):
             self.assertEqual(updates, [True])
             config = json.loads((stage2_out / "run_config.json").read_text(encoding="utf-8"))
             self.assertEqual(config["semantic_cost_mode"], "bank")
-            self.assertEqual(config["teacher_hits"], {"train": 2, "val": 2, "test": 2})
+            self.assertEqual(config["teacher_hits"], {"train": 3, "val": 2, "test": 2})
+            self.assertEqual(config["training_pseudo_count"], 1)
             history = json.loads((stage2_out / "history.json").read_text(encoding="utf-8"))
             self.assertEqual(len(history), 2)
             self.assertEqual(history[1]["train_loss"], history[1]["train_cls"])
             self.assertEqual(config["clinical_eta"], 0)
-            from run_student_gt_qdm_ablation_20260809 import flatten_probs, load_prob_cache
-
-            image_probs = load_prob_cache(fixture / "student_image_prob_cache.jsonl")
             train_manifest = [row for row in stage1.clean.read_jsonl(manifest)
                               if row["student_training"]["split"] == "train"]
             window = torch.stack([torch.from_numpy(flatten_probs(image_probs[row["input_paths"][0]]))
@@ -291,8 +321,8 @@ class SemanticCostTest(unittest.TestCase):
             )
             self.assertEqual(evaluation.returncode, 0, evaluation.stderr)
             predictions = (fixture / "evaluation" / "seed42_predictions.csv").read_text(encoding="utf-8")
-            self.assertEqual(len(predictions.splitlines()), 7)
-            from run_student_gt_qdm_ablation_20260809 import ResidualTemporalHead, TemporalHead
+            self.assertEqual(len(predictions.splitlines()), len(packages) + 1)
+            from run_gt_qdm_ablation import ResidualTemporalHead, TemporalHead
 
             old_checkpoint = Path(temp) / "legacy_temporal.pt"
             torch.save(TemporalHead().state_dict(), old_checkpoint)

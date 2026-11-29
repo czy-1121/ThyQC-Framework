@@ -22,7 +22,7 @@
   "method": "ThyQC_G2D_UOT",
   "architecture": "residual_gt_qdm_v1",
   "input": "window probability baseline + 4 ordered sparse-frame probabilities for the GRU",
-  "optimization_objective": "physician CE on residual-corrected logits",
+  "optimization_objective": "weighted CE on residual-corrected logits with physician and teacher pseudo-labels",
   "reasoning_state_loss": false,
   "independent_chain_loss": false,
   "independent_kg_loss": false,

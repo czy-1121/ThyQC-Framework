@@ -61,6 +61,39 @@ def deduplicate_rows(rows):
     return out
 
 
+def gt_qdm_input_paths(row):
+    paths = row.get("input_paths")
+    if isinstance(paths, (list, tuple)) and len(paths) >= 5:
+        selected = [paths[0], *paths[-4:]]
+        if all(isinstance(path, str) and path.strip() for path in selected):
+            return selected
+    raise ValueError("global_ordered requires a window image followed by four ordered frames")
+
+
+def load_gt_qdm_splits(path):
+    """Keep gold evaluation splits and add complete teacher training rows."""
+    splits = {split: [] for split in ("train", "val", "test")}
+    pseudo_train = []
+    for row in read_jsonl(path):
+        split = row.get("student_training", {}).get("split")
+        source = str(row.get("label_source", "")).strip().lower()
+        if split not in splits:
+            continue
+        if source.startswith("doctor_gold"):
+            splits[split].append(row)
+        elif split == "train" and source.startswith("teacher"):
+            labels = row.get("student_label")
+            if not isinstance(labels, dict) or any(labels.get(task) not in classes for task, classes in TASKS.items()):
+                continue
+            try:
+                gt_qdm_input_paths(row)
+            except ValueError:
+                continue
+            pseudo_train.append(row)
+    splits["train"].extend(pseudo_train)
+    return {split: deduplicate_rows(rows) for split, rows in splits.items()}
+
+
 def flatten_probs(prob_dict):
     vals = []
     for task in TASK_NAMES:
@@ -161,9 +194,7 @@ def rows_to_arrays(rows, image_prob_cache, mode, teacher_probs=None):
         if mode == "contact_sheet":
             seq_paths = [paths[0]]
         elif mode == "global_ordered":
-            if len(paths) < 5:
-                raise ValueError("global_ordered requires a window image followed by four ordered frames")
-            seq_paths = paths[:1] + paths[-4:]
+            seq_paths = gt_qdm_input_paths(row)
         else:
             seq_paths = paths[-4:]
         xs.append(np.stack([flatten_probs(image_prob_cache[p]) for p in seq_paths], axis=0))

@@ -22,7 +22,7 @@ from transformers import AutoProcessor
 _CODE_ROOT = os.environ.get("THYQC_CODE_ROOT", str(Path(__file__).resolve().parent))
 if _CODE_ROOT not in sys.path:
     sys.path.insert(0, _CODE_ROOT)
-import train_internvl_clean_gt_qdm_student_20260809 as clean
+import train_student_baseline as clean
 
 legacy = clean.base
 
