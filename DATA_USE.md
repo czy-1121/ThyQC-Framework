@@ -9,7 +9,7 @@ Use authorized clinical data for acquisition quality research. Patient re-identi
 | `data/private/manifest.jsonl` | Each row has `sample_id`, `input_paths`, `student_label` keyed by task, `student_training.split` and `label_source`. For GT-QDM, use a contact sheet followed by four ordered frames and the existing `doctor_gold` label-source prefix. |
 | `data/private/teacher_package.jsonl` | Each row has a matching `sample_id`, `segment_id` or `review_id`, per-task class probabilities in `teacher_probabilities` or `probabilities`, and nonempty `structured_rationale` text for each task. The rationale JSONL may also be supplied separately. |
 | `data/private/evaluation/labels.csv` | `anon_id` and one class label per task using the task names as column headers. |
-| `data/private/evaluation/seed{41,42,43}_public_features.jsonl` | One record per matching `anon_id`, with `token_probs` containing the contact-sheet and ordered-frame probabilities. Each token maps task name to probabilities in the training code's class order. |
+| `data/private/evaluation/seed{41,42,43}_public_features.jsonl` | One record per matching `anon_id`. `token_probs` contains the window softmax followed by four ordered frame softmax vectors. Each vector contains all task probabilities in the training code's class order. Use direct student softmax outputs for the window and frames. |
 
 See [the synthetic example](data/synthetic/README.md) to generate a small package with the expected ordering and identifiers.
 

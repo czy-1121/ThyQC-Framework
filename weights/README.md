@@ -10,17 +10,16 @@ The Hugging Face repository ID can be passed directly to `--model-path`.
 
 ## ThyQC checkpoints
 
-The repository stores the three released student runs with Git LFS:
+The repository stores the three released window student checkpoints with Git LFS.
 
 ```text
 weights/
   thyqc/
     seed41_backbone_state.pt
-    seed41_gt_qdm_state.pt
     seed42_backbone_state.pt
-    seed42_gt_qdm_state.pt
     seed43_backbone_state.pt
-    seed43_gt_qdm_state.pt
 ```
 
 Run `git lfs pull` after cloning if the checkpoint files were not downloaded automatically.
+
+Stage 2 creates a separate residual GT-QDM checkpoint under the run output directory. Use that checkpoint for the current inference and evaluation code.

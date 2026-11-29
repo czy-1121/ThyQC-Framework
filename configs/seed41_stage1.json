@@ -17,12 +17,11 @@
   "lora_alpha": 32,
   "max_num": 6,
   "max_images": 1,
-  "pseudo_hard_weight": 1.0,
   "teacher_on_physician": true,
   "prob_teacher_on_physician": true,
   "lambda_prob": 0.06,
   "lambda_g2d": 1.8,
-  "clinical_eta": 1.0,
+  "clinical_eta": 0.0,
   "semantic_context_weight": 2.0,
   "semantic_rationale_weight": 1.0,
   "semantic_cost_mode": "probability",
@@ -38,10 +37,12 @@
   "rs_loss": false,
   "independent_chain_loss": false,
   "independent_kg_loss": false,
-  "clinical_cost": "chain+kg mappings in C_clin",
+  "clinical_cost": "disabled",
   "task_count": 5,
   "prob_teacher_source": "<teacher_labels.jsonl>",
   "teacher_source_mass": "raw probabilities before consistency-graph projection",
   "semantic_cost": "probability",
-  "uot_objective": "transport + source generalized-KL + target generalized-KL - entropy"
+  "optimization_objective": "window probability fidelity and G2D-UOT",
+  "sinkhorn_solver": "transport work + marginal generalized-KL relaxation - entropy regularization",
+  "uot_objective": "batch mean of transport work"
 }

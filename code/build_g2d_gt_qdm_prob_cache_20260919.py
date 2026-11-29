@@ -1,4 +1,4 @@
-"""Build image-probability features for the GT-QDM stage."""
+"""Cache the frozen window student's raw task softmax for each image."""
 from __future__ import annotations
 
 import argparse
@@ -40,6 +40,7 @@ def run():
         args.model_path, lora_rank=16, lora_alpha=32
     ).cuda().eval()
     load_report = base.load_trainable_state(model, args.checkpoint)
+    model.requires_grad_(False)
 
     output = Path(args.out)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -57,7 +58,7 @@ def run():
                 for key in ("input_ids", "attention_mask", "pixel_values")
             })
             probabilities = {
-                task: F.softmax(logits[task], dim=-1).cpu().float()
+                task: F.softmax(logits[task].float(), dim=-1).cpu()
                 for task in base.TASKS
             }
             for index, path in enumerate(paths):

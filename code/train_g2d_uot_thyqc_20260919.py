@@ -92,11 +92,8 @@ def load_manifest_with_raw_teacher(
         prob_teacher_item = clean.teacher_lookup(
             row, teacher_bank if prob_teacher_bank is None else prob_teacher_bank
         )
-        # Physician-reviewed rows are supervision anchors.  Do not replace
-        # their task-local/UOT source mass with a possibly conflicting teacher
-        # prediction merely because the same sample also exists in the teacher
-        # bank.  Teacher probabilities remain the source mass for the expanded
-        # teacher-pseudo rows, matching the established ThyQC data contract.
+        # Use physician label distributions on physician rows unless a teacher
+        # target is explicitly enabled for that source.
         use_teacher = teacher_item is not None and (
             teacher_on_physician or not is_physician
         )
@@ -144,8 +141,6 @@ def load_manifest_with_raw_teacher(
             "labels": labels,
             "soft_targets": soft_targets,
             "uot_targets": uot_targets,
-            # The threshold in anchor_ce is now exact: teacher confidence is
-            # capped at .95 by the loader, while physician anchors are .98.
             "teacher_confidence": 0.98 if is_physician else (
                 teacher_item["confidence"] if teacher_item is not None else 0.70
             ),
@@ -235,23 +230,6 @@ def attach_sample_semantic_costs(rows, model, tokenizer, context_weight, mode, r
     return prototypes, costs
 
 
-def anchor_ce(logits, labels, confidence, pseudo_weight):
-    """Physician CE is the anchor; teacher pseudo-hard CE is down-weighted."""
-    # The legacy collator does not carry label_source into the batch.  Its
-    # doctor anchors are assigned confidence 0.98, while pseudo rows are <=
-    # 0.95, so this threshold preserves the old source distinction exactly.
-    weights = torch.where(confidence.to(next(iter(logits.values())).device) >= 0.97,
-                          torch.ones_like(confidence),
-                          torch.full_like(confidence, float(pseudo_weight)))
-    losses = []
-    for task in TASKS:
-        y = labels[task].to(weights.device)
-        # Average over examples, not over the sum of their weights.  Dividing by
-        # weights.sum() cancels pseudo_weight completely when batch_size == 1.
-        losses.append((F.cross_entropy(logits[task], y, reduction="none") * weights).mean())
-    return sum(losses) / len(losses)
-
-
 def local_probability_fidelity(logits, soft_targets, confidence, temperature=2.0):
     losses = []
     for task in TASKS:
@@ -309,14 +287,10 @@ def run():
     ap.add_argument("--lora-alpha", type=int, default=32)
     ap.add_argument("--max-num", type=int, default=6)
     ap.add_argument("--max-images", type=int, default=1)
-    ap.add_argument("--pseudo-hard-weight", type=float, default=1.0)
     ap.add_argument(
         "--teacher-on-physician",
         action="store_true",
-        help=(
-            "Keep physician labels for L_cls while using available teacher "
-            "probabilities as the UOT source mass."
-        ),
+        help="Use available teacher probabilities as the UOT source on physician rows.",
     )
     ap.add_argument(
         "--prob-teacher-on-physician",
@@ -325,7 +299,8 @@ def run():
     )
     ap.add_argument("--lambda-prob", type=float, default=0.06)
     ap.add_argument("--lambda-g2d", type=float, default=1.8)
-    ap.add_argument("--clinical-eta", type=float, default=1.0)
+    ap.add_argument("--clinical-eta", type=float, default=0.0,
+                    help="Optional clinical cost weight for ablations.")
     ap.add_argument("--semantic-context-weight", type=float, default=2.0)
     ap.add_argument("--semantic-rationale-weight", type=float, default=1.0)
     ap.add_argument("--semantic-cost-mode", choices=("probability", "fixed_jaccard"),
@@ -403,7 +378,7 @@ def run():
     loader = lambda ds, train=False: DataLoader(ds, batch_size=args.batch_size if train else 1,
         sampler=sampler if train else None, shuffle=(sampler is None and train), collate_fn=collator, num_workers=0)
     train_loader, val_loader, test_loader = loader(train_ds, True), loader(val_ds), loader(test_ds)
-    clinical_cost = clinical_relation_cost_matrix(TASKS).cuda()
+    clinical_cost = clinical_relation_cost_matrix(TASKS).cuda() if args.clinical_eta else None
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr, weight_decay=0.01)
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -423,24 +398,22 @@ def run():
     for epoch in range(1, args.epochs + 1):
         model.train(); optimizer.zero_grad(set_to_none=True)
         totals = {k: 0.0 for k in (
-            "loss", "cls", "prob", "g2d_uot", "uot_transport",
+            "loss", "prob", "g2d_uot", "uot_transport",
             "uot_source_kl", "uot_target_kl", "uot_negative_entropy"
         )}
         for step, batch in enumerate(train_loader, 1):
             logits = model(batch)
-            labels = {task: batch["labels"][task].cuda() for task in TASKS}
             conf = batch["teacher_confidence"].cuda()
-            # Collator preserves metadata in order; use the same rows to mark
-            # doctor anchors versus teacher-generated pseudo-hard examples.
-            anchor = anchor_ce(logits, labels, conf, args.pseudo_hard_weight)
             prob = local_probability_fidelity(logits, batch["soft_targets"], conf, args.temperature)
-            sample_cost = batch["semantic_cost"].cuda() + args.clinical_eta * clinical_cost.unsqueeze(0)
+            sample_cost = batch["semantic_cost"].cuda()
+            if clinical_cost is not None:
+                sample_cost = sample_cost + args.clinical_eta * clinical_cost.unsqueeze(0)
             uot, uot_parts = g2d_uot_loss(logits, batch["uot_targets"], sample_cost, epsilon=args.uot_epsilon,
                                           rho=args.uot_rho, iterations=args.uot_iterations,
                                           mode=args.uot_loss_mode)
-            loss = anchor + args.lambda_prob * prob + args.lambda_g2d * uot
+            loss = args.lambda_prob * prob + args.lambda_g2d * uot
             (loss / args.grad_accum).backward()
-            for key, val in (("loss", loss), ("cls", anchor), ("prob", prob), ("g2d_uot", uot)):
+            for key, val in (("loss", loss), ("prob", prob), ("g2d_uot", uot)):
                 totals[key] += float(val.detach().cpu())
             for key, val in uot_parts.items():
                 totals[f"uot_{key}"] += float(val.cpu())
@@ -462,12 +435,15 @@ def run():
             (out / "best_validation_metrics.json").write_text(json.dumps(val_metrics, indent=2), encoding="utf-8")
     (out / "history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
     (out / "run_config.json").write_text(json.dumps({**vars(args), "method": "g2d_uot_thyqc", "rs_loss": False,
-        "independent_chain_loss": False, "independent_kg_loss": False, "clinical_cost": "chain+kg mappings in C_clin",
+        "independent_chain_loss": False, "independent_kg_loss": False,
+        "clinical_cost": "chain+kg mappings in C_clin" if args.clinical_eta else "disabled",
         "task_count": len(TASKS), "teacher_soft_hits": soft_hits,
         "prob_teacher_source": args.prob_teacher_jsonl or args.teacher_jsonl,
         "teacher_source_mass": "raw probabilities before consistency-graph projection",
-        "semantic_cost": args.semantic_cost_mode,
-        "uot_objective": "transport + source generalized-KL + target generalized-KL - entropy"}, indent=2), encoding="utf-8")
+        "semantic_cost": args.semantic_cost_mode, "optimization_objective": "window probability fidelity and G2D-UOT",
+        "sinkhorn_solver": "transport work + marginal generalized-KL relaxation - entropy regularization",
+        "uot_objective": ("batch mean of transport work" if args.uot_loss_mode == "transport"
+                          else "full entropic UOT objective")}, indent=2), encoding="utf-8")
     if not args.validation_only:
         legacy.load_trainable_state(model, str(out / "best_trainable_state.pt"))
         test_metrics, test_graph, records, timing = legacy.evaluate(model, test_loader, measure_timing=True)

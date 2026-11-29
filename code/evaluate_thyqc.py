@@ -1,4 +1,4 @@
-"""Evaluate ThyQC predictions with the bundled GT-QDM checkpoints."""
+"""Evaluate ThyQC with a trained four-frame residual checkpoint."""
 from __future__ import annotations
 
 import argparse
@@ -48,14 +48,6 @@ def load_labels(path, anon_ids):
     }
 
 
-def load_state(path):
-    try:
-        checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-    except TypeError:
-        checkpoint = torch.load(path, map_location="cpu")
-    return checkpoint.get("state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
-
-
 def write_csv(path, rows, fieldnames):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="") as target:
@@ -64,14 +56,13 @@ def write_csv(path, rows, fieldnames):
         writer.writerows(rows)
 
 
-def evaluate_seed(seed, output_dir, features_dir, labels):
+def evaluate_seed(seed, output_dir, features_dir, labels, checkpoint_root):
     features = features_dir / f"seed{seed}_public_features.jsonl"
-    checkpoint = ROOT / "weights" / "thyqc" / f"seed{seed}_gt_qdm_state.pt"
+    checkpoint = checkpoint_root / f"seed{seed}" / "gt_qdm" / "best_gt_qdm_state.pt"
 
     anon_ids, inputs = load_features(features)
     y_true = load_labels(labels, anon_ids)
-    model = thyqc.TemporalHead()
-    model.load_state_dict(load_state(checkpoint))
+    model = thyqc.ResidualTemporalHead.from_checkpoint(checkpoint)
     model.eval()
     with torch.no_grad():
         logits = model(inputs)
@@ -109,13 +100,15 @@ def main():
     group.add_argument("--all-seeds", action="store_true")
     parser.add_argument("--features-dir", type=Path, required=True)
     parser.add_argument("--labels", type=Path, required=True)
+    parser.add_argument("--checkpoint-root", type=Path, default=ROOT / "outputs",
+                        help="Root containing seed*/gt_qdm/best_gt_qdm_state.pt checkpoints.")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "results" / "evaluation")
     args = parser.parse_args()
 
     seeds = (41, 42, 43) if args.all_seeds or args.seed is None else (args.seed,)
     all_rows = []
     for seed in seeds:
-        rows = evaluate_seed(seed, args.output_dir, args.features_dir, args.labels)
+        rows = evaluate_seed(seed, args.output_dir, args.features_dir, args.labels, args.checkpoint_root)
         all_rows.extend(rows)
         mean_row = next(row for row in rows if row["task"] == "five_task_mean")
         print(json.dumps({

@@ -21,7 +21,6 @@ venv/
 *.jsonl
 *.pt
 !/weights/thyqc/seed4[123]_backbone_state.pt
-!/weights/thyqc/seed4[123]_gt_qdm_state.pt
 *.pth
 *.safetensors
 *.dcm

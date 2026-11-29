@@ -32,18 +32,17 @@ class ThyQCFrameworkTest(unittest.TestCase):
             self.assertFalse((ROOT / "data" / name).exists())
         self.assertFalse((ROOT / "results" / "features").exists())
 
-    def test_three_seed_weights_are_bundled(self):
+    def test_three_window_checkpoints_are_bundled(self):
         weight_root = ROOT / "weights" / "thyqc"
         for seed in (41, 42, 43):
             backbone = weight_root / f"seed{seed}_backbone_state.pt"
-            temporal = weight_root / f"seed{seed}_gt_qdm_state.pt"
-            for checkpoint, minimum in ((backbone, 1_000_000), (temporal, 10_000)):
-                size = checkpoint.stat().st_size
-                if size < 200:
-                    pointer = checkpoint.read_text(encoding="ascii").splitlines()
-                    self.assertEqual(pointer[0], "version https://git-lfs.github.com/spec/v1")
-                    size = int(pointer[2].split()[-1])
-                self.assertGreater(size, minimum)
+            size = backbone.stat().st_size
+            if size < 200:
+                pointer = backbone.read_text(encoding="ascii").splitlines()
+                self.assertEqual(pointer[0], "version https://git-lfs.github.com/spec/v1")
+                size = int(pointer[2].split()[-1])
+            self.assertGreater(size, 1_000_000)
+            self.assertFalse((weight_root / f"seed{seed}_gt_qdm_state.pt").exists())
 
     def test_teacher_code_is_present_without_teacher_assets(self):
         teacher_root = ROOT / "code" / "teacher"
@@ -66,6 +65,7 @@ class ThyQCFrameworkTest(unittest.TestCase):
         self.assertEqual(defaults["--semantic-context-weight"], 2.0)
         self.assertEqual(defaults["--semantic-rationale-weight"], 1.0)
         self.assertEqual(defaults["--uot-loss-mode"], "transport")
+        self.assertEqual(defaults["--clinical-eta"], 0)
 
     def test_stage2_defaults_match_reference_configuration(self):
         defaults = argparse_defaults(ROOT / "code" / "train_g2d_uot_gt_qdm_seed42_20260919.py")
@@ -73,16 +73,21 @@ class ThyQCFrameworkTest(unittest.TestCase):
         self.assertEqual(defaults["--lambda-g2d"], 1.8)
         self.assertEqual(defaults["--semantic-cost-mode"], "bank")
         self.assertEqual(defaults["--uot-loss-mode"], "transport")
+        self.assertEqual(defaults["--clinical-eta"], 0)
 
     def test_seed_templates_use_same_objective(self):
         for path in (ROOT / "configs").glob("seed*.json"):
             config = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(config["lambda_prob"], 0.06)
             self.assertEqual(config["lambda_g2d"], 1.8)
+            self.assertEqual(config["clinical_eta"], 0)
             if path.stem.endswith("stage1"):
                 self.assertEqual(config["semantic_cost_mode"], "probability")
             else:
                 self.assertEqual(config["semantic_cost_mode"], "bank")
+                self.assertEqual(config["architecture"], "residual_gt_qdm_v1")
+                self.assertEqual(config["init_state"], "")
+                self.assertGreater(config["epochs"], 0)
                 self.assertTrue(config["semantic_cost_bank"].endswith("semantic_cost_bank_probability_rationale_v2.pt"))
             self.assertEqual(config["uot_loss_mode"], "transport")
 

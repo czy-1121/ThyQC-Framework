@@ -161,6 +161,8 @@ def rows_to_arrays(rows, image_prob_cache, mode, teacher_probs=None):
         if mode == "contact_sheet":
             seq_paths = [paths[0]]
         elif mode == "global_ordered":
+            if len(paths) < 5:
+                raise ValueError("global_ordered requires a window image followed by four ordered frames")
             seq_paths = paths[:1] + paths[-4:]
         else:
             seq_paths = paths[-4:]
@@ -307,6 +309,31 @@ class TemporalHead(nn.Module):
         out, _ = self.gru(x)
         feat = out[:, -1, :]
         return {task: head(feat) for task, head in self.heads.items()}
+
+
+def window_log_probabilities(window_probs):
+    # A finite floor keeps CE and KL defined even if a cached softmax underflowed.
+    return split_flat_probs(window_probs.clamp_min(torch.finfo(window_probs.dtype).tiny).log())
+
+
+class ResidualTemporalHead(TemporalHead):
+    architecture = "residual_gt_qdm_v1"
+
+    def forward(self, x):
+        if x.ndim != 3 or x.shape[1:] != (5, PROB_DIM):
+            raise ValueError("GT-QDM expects a window probability vector followed by four ordered frames")
+        window_logits = window_log_probabilities(x[:, 0])
+        residuals = super().forward(x[:, 1:])
+        return {task: window_logits[task] + residuals[task] for task in TASKS}
+
+    @classmethod
+    def from_checkpoint(cls, path):
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+        if not isinstance(checkpoint, dict) or checkpoint.get("architecture") != cls.architecture:
+            raise ValueError("GT-QDM requires a checkpoint trained with the four-frame residual architecture")
+        model = cls()
+        model.load_state_dict(checkpoint["state_dict"])
+        return model
 
 
 def task_prob_dict_from_logits(logits):

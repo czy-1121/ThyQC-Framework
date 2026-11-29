@@ -1,4 +1,4 @@
-"""Train the original ThyQC GT-QDM head with the G2D-UOT objective."""
+"""Train the four-frame GT-QDM residual with frozen window predictions."""
 from __future__ import annotations
 
 import argparse
@@ -40,6 +40,32 @@ def raw_teacher_targets(rows, teacher_bank):
     return {task: np.stack(values).astype(np.float32) for task, values in arrays.items()}, hits
 
 
+@torch.no_grad()
+def frozen_window_distillation(window, source, semantic_cost, args, device):
+    """Report the window losses once, outside residual training."""
+    total_prob, total_uot = 0.0, 0.0
+    clinical_cost = clinical_relation_cost_matrix(old.TASKS).to(device) if args.clinical_eta else None
+    sinkhorn = (unbalanced_sinkhorn_transport_discrepancy if args.uot_loss_mode == "transport"
+                else unbalanced_sinkhorn_objective)
+    for start in range(0, len(window), args.batch_size):
+        batch = slice(start, start + args.batch_size)
+        student_mass = window[batch].to(device)
+        window_logits = old.window_log_probabilities(student_mass)
+        teacher = {task: source[task][batch] for task in old.TASKS}
+        prob = sum(F.kl_div(window_logits[task], teacher[task], reduction="batchmean")
+                   for task in old.TASKS) / len(old.TASKS)
+        cost = semantic_cost[batch].to(device)
+        if clinical_cost is not None:
+            cost = cost + args.clinical_eta * clinical_cost
+        uot = sinkhorn(flatten_task_probs(teacher, old.TASK_NAMES), student_mass, cost,
+                       epsilon=args.uot_epsilon, rho=args.uot_rho, iterations=args.uot_iterations)
+        total_prob += float(prob) * len(student_mass)
+        total_uot += float(uot) * len(student_mass)
+    prob = total_prob / len(window)
+    uot = total_uot / len(window)
+    return {"prob": prob, "g2d_uot": uot, "weighted_total": args.lambda_prob * prob + args.lambda_g2d * uot}
+
+
 def evaluate(model, x, y, device):
     model.eval()
     with torch.no_grad():
@@ -71,15 +97,15 @@ def run():
     ap.add_argument("--semantic-cost-bank", default="")
     ap.add_argument("--semantic-cost-mode", choices=("bank", "fixed_jaccard"), default="bank")
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--init-state", default="")
+    ap.add_argument("--init-state", default="", help="Optional four-frame residual checkpoint.")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--epochs", type=int, default=260)
     ap.add_argument("--patience", type=int, default=55)
     ap.add_argument("--batch-size", type=int, default=96)
     ap.add_argument("--lr", type=float, default=8e-4)
-    ap.add_argument("--lambda-prob", type=float, default=0.06)
-    ap.add_argument("--lambda-g2d", type=float, default=1.8)
-    ap.add_argument("--clinical-eta", type=float, default=1.0)
+    ap.add_argument("--lambda-prob", type=float, default=0.06, help="Weight for the frozen-window diagnostic.")
+    ap.add_argument("--lambda-g2d", type=float, default=1.8, help="Weight for the frozen-window diagnostic.")
+    ap.add_argument("--clinical-eta", type=float, default=0.0, help="Optional clinical cost weight for ablations.")
     ap.add_argument("--uot-epsilon", type=float, default=0.08)
     ap.add_argument("--uot-rho", type=float, default=0.50)
     ap.add_argument("--uot-iterations", type=int, default=30)
@@ -119,16 +145,14 @@ def run():
         "input_shape": list(data["train"][0].shape), "source_probability_stage": "raw_pre_KG_projection"}), flush=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = old.TemporalHead().to(device)  # exact legacy GT-QDM architecture
-    if args.init_state:
-        checkpoint = torch.load(args.init_state, map_location="cpu", weights_only=False)
-        state_dict = checkpoint.get("state_dict", checkpoint) if isinstance(checkpoint, dict) else checkpoint
-        model.load_state_dict(state_dict)
+    model = (old.ResidualTemporalHead.from_checkpoint(args.init_state) if args.init_state
+             else old.ResidualTemporalHead()).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-3)
     class_weights = {t: old.class_weights(data["train"][1][t], len(old.TASKS[t])).to(device) for t in old.TASKS}
     train_x = torch.tensor(data["train"][0], dtype=torch.float32)
     teacher_t = old.soft_to_tensor(data["train"][2], device)
-    clinical_cost = clinical_relation_cost_matrix(old.TASKS).to(device)
+    window_diagnostics = frozen_window_distillation(train_x[:, 0], teacher_t, data["train"][4], args, device)
+    print(json.dumps({"event": "frozen_window_distillation", **window_diagnostics}), flush=True)
     initial_val_metrics, _ = evaluate(model, data["val"][0], data["val"][1], device)
     best_score = next(r for r in initial_val_metrics if r["task"] == "five_task_mean")["Macro-F1"]
     best_epoch, stale = 0, 0
@@ -138,39 +162,27 @@ def run():
         "test_evaluated": False}), flush=True)
 
     for epoch in range(1, args.epochs + 1):
-        model.train(); order = torch.randperm(len(train_x)); totals = {k: 0.0 for k in (
-            "loss", "cls", "prob", "g2d_uot", "uot_transport",
-            "uot_source_kl", "uot_target_kl", "uot_negative_entropy"
-        )}; batches = 0
+        model.train()
+        order = torch.randperm(len(train_x))
+        total_cls, batches = 0.0, 0
         for start in range(0, len(order), args.batch_size):
-            sel = order[start:start + args.batch_size]; idx = sel.numpy(); logits = model(train_x[sel].to(device))
-            anchor = sum(F.cross_entropy(logits[t], torch.tensor(data["train"][1][t][idx], device=device), weight=class_weights[t]) for t in old.TASKS) / len(old.TASKS)
-            prob = sum(F.kl_div(F.log_softmax(logits[t], dim=-1), teacher_t[t][sel].detach(), reduction="batchmean") for t in old.TASKS) / len(old.TASKS)
-            student = {t: F.softmax(logits[t], dim=-1) for t in old.TASKS}
-            source_mass = flatten_task_probs({t: teacher_t[t][sel] for t in old.TASKS}, list(old.TASKS))
-            target_mass = flatten_task_probs(student, list(old.TASKS))
-            cost = data["train"][4][sel].to(device) + args.clinical_eta * clinical_cost.unsqueeze(0)
-            if args.uot_loss_mode == "transport":
-                uot = unbalanced_sinkhorn_transport_discrepancy(
-                    source_mass, target_mass, cost, epsilon=args.uot_epsilon,
-                    rho=args.uot_rho, iterations=args.uot_iterations
-                )
-                zero = uot.detach() * 0
-                uot_parts = {"transport": uot.detach(), "source_kl": zero,
-                             "target_kl": zero, "negative_entropy": zero}
-            else:
-                uot, uot_parts = unbalanced_sinkhorn_objective(
-                    source_mass, target_mass, cost, epsilon=args.uot_epsilon,
-                    rho=args.uot_rho, iterations=args.uot_iterations, return_components=True
-                )
-            loss = anchor + args.lambda_prob * prob + args.lambda_g2d * uot
-            optimizer.zero_grad(set_to_none=True); loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); optimizer.step()
-            for k, v in (("loss", loss), ("cls", anchor), ("prob", prob), ("g2d_uot", uot)): totals[k] += float(v.detach().cpu())
-            for key, value in uot_parts.items(): totals[f"uot_{key}"] += float(value.cpu())
+            sel = order[start:start + args.batch_size]
+            idx = sel.numpy()
+            logits = model(train_x[sel].to(device))
+            anchor = sum(F.cross_entropy(
+                logits[task], torch.tensor(data["train"][1][task][idx], device=device),
+                weight=class_weights[task],
+            ) for task in old.TASKS) / len(old.TASKS)
+            optimizer.zero_grad(set_to_none=True)
+            anchor.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            total_cls += float(anchor.detach())
             batches += 1
         val_metrics, _ = evaluate(model, data["val"][0], data["val"][1], device)
         val_score = next(r for r in val_metrics if r["task"] == "five_task_mean")["Macro-F1"]
-        row = {"epoch": epoch, **{f"train_{k}": totals[k] / batches for k in totals}, "val_mean_macro_f1": val_score}
+        row = {"epoch": epoch, "train_loss": total_cls / batches, "train_cls": total_cls / batches,
+               "val_mean_macro_f1": val_score}
         history.append(row)
         if val_score > best_score:
             best_score, best_epoch = val_score, epoch
@@ -181,19 +193,22 @@ def run():
         if stale >= args.patience: break
 
     model.load_state_dict(best_state)
-    torch.save(best_state, out / "best_gt_qdm_state.pt")
+    torch.save({"architecture": model.architecture, "state_dict": best_state}, out / "best_gt_qdm_state.pt")
     val_metrics, val_probs = evaluate(model, data["val"][0], data["val"][1], device)
     old.write_task_metrics(out / "best_validation_metrics.csv", [{"variant": "ThyQC_G2D_UOT", **r} for r in val_metrics])
     (out / "best_validation_metrics.json").write_text(json.dumps(val_metrics, indent=2), encoding="utf-8")
     (out / "history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
-    config = {**vars(args), "method": "ThyQC_G2D_UOT", "architecture": "legacy_TemporalHead_GT_QDM",
-        "input": "contact-sheet probability + 4 ordered sparse-frame probabilities", "classification_anchor": "physician CE",
-        "pseudo_hard_anchor": "retained in frozen B4/frame probability producer", "probability_fidelity": True,
+    config = {**vars(args), "method": "ThyQC_G2D_UOT", "architecture": model.architecture,
+        "input": "window probability baseline + 4 ordered sparse-frame probabilities for the GRU",
+        "optimization_objective": "physician CE on residual-corrected logits",
+        "frozen_window_distillation": window_diagnostics,
         "reasoning_state_loss": False, "independent_chain_loss": False, "independent_kg_loss": False,
         "inference_kg_projection": False, "teacher_source_mass": "raw pre-projection five-task probabilities",
-        "semantic_cost": args.semantic_cost_mode, "clinical_cost": "legacy chain+KG relations",
-        "uot_objective": ("relaxed-marginal Sinkhorn transport discrepancy" if args.uot_loss_mode == "transport"
-                          else "transport + source generalized-KL + target generalized-KL - entropy"),
+        "semantic_cost": args.semantic_cost_mode,
+        "clinical_cost": "chain+kg mappings in C_clin" if args.clinical_eta else "disabled",
+        "sinkhorn_solver": "transport work + marginal generalized-KL relaxation - entropy regularization",
+        "window_uot_diagnostic": ("batch mean of transport work" if args.uot_loss_mode == "transport"
+                                  else "full entropic UOT objective"),
         "teacher_hits": teacher_hits, "best_epoch_by_validation": best_epoch}
     (out / "run_config.json").write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
     result = {"event": "done", "best_epoch": best_epoch, "best_val_mean_macro_f1": best_score,
