@@ -46,7 +46,7 @@ def load_teacher_probability_bank(path):
     if not path or not Path(path).exists():
         return bank
     for row in read_jsonl(path):
-        probs = row.get("probabilities") or {}
+        probs = row.get("probabilities") or row.get("teacher_probabilities") or {}
         if not probs:
             continue
         converted = {}

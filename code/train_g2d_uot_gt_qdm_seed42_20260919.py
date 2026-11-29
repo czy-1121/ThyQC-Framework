@@ -18,6 +18,7 @@ if _CODE_ROOT not in sys.path:
 import run_student_gt_qdm_ablation_20260809 as old
 
 from g2d_uot_core import (clinical_relation_cost_matrix, flatten_task_probs,
+                          load_semantic_cost_bank, lookup_sample_semantic_costs,
                           semantic_cost_matrix,
                           unbalanced_sinkhorn_objective,
                           unbalanced_sinkhorn_transport_discrepancy)
@@ -68,7 +69,7 @@ def run():
     ap.add_argument("--prob-cache", required=True)
     ap.add_argument("--teacher-jsonl", required=True)
     ap.add_argument("--semantic-cost-bank", default="")
-    ap.add_argument("--semantic-cost-mode", choices=("bank", "fixed_jaccard"), default="fixed_jaccard")
+    ap.add_argument("--semantic-cost-mode", choices=("bank", "fixed_jaccard"), default="bank")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--init-state", default="")
     ap.add_argument("--seed", type=int, default=42)
@@ -91,30 +92,28 @@ def run():
     out = Path(args.out_dir); out.mkdir(parents=True, exist_ok=True)
     rows = old.deduplicate_rows([r for r in old.read_jsonl(args.manifest) if str(r.get("label_source", "")).startswith("doctor_gold")])
     splits = {s: [r for r in rows if r.get("student_training", {}).get("split") == s] for s in ("train", "val", "test")}
-    cache = old.load_prob_cache(args.prob_cache)
-    teacher = old.load_teacher_probs(args.teacher_jsonl)
-    semantic_bank = None
     if args.semantic_cost_mode == "bank":
         if not args.semantic_cost_bank:
-            raise ValueError("--semantic-cost-bank is required for bank mode")
-        semantic_bank = torch.load(args.semantic_cost_bank, map_location="cpu", weights_only=False)["costs"]
-    fixed_semantic = semantic_cost_matrix(old.TASKS)
+            ap.error("--semantic-cost-bank is required in bank mode; use the stage 1 probability rationale bank")
+        bank = load_semantic_cost_bank(args.semantic_cost_bank, old.TASKS)
+        semantic_costs = {
+            name: lookup_sample_semantic_costs(split, bank, old.normalize_id)
+            for name, split in splits.items()
+        }
+    else:
+        fixed_semantic = semantic_cost_matrix(old.TASKS)
+        semantic_costs = {
+            name: fixed_semantic.unsqueeze(0).expand(len(split), -1, -1)
+            for name, split in splits.items()
+        }
+    cache = old.load_prob_cache(args.prob_cache)
+    teacher = old.load_teacher_probs(args.teacher_jsonl)
     data = {}
     teacher_hits = {}
     for name in ("train", "val", "test"):
         x, y, _, meta, _ = old.rows_to_arrays(splits[name], cache, "global_ordered", teacher)
         source, hits = raw_teacher_targets(splits[name], teacher)
-        sample_costs = []
-        for item in meta:
-            if semantic_bank is None:
-                value = fixed_semantic
-            else:
-                keys = [old.normalize_id(item.get("sample_id")), old.normalize_id(item.get("review_id"))]
-                value = next((semantic_bank[key] for key in keys if key in semantic_bank), None)
-                if value is None:
-                    raise KeyError(f"No sample-specific semantic cost for {keys}")
-            sample_costs.append(torch.as_tensor(value, dtype=torch.float32))
-        data[name] = (x, y, source, meta, torch.stack(sample_costs)); teacher_hits[name] = hits
+        data[name] = (x, y, source, meta, semantic_costs[name]); teacher_hits[name] = hits
     print(json.dumps({"event": "loaded", "method": "ThyQC_G2D_UOT_GT_QDM", "seed": args.seed,
         "splits": {k: len(v) for k, v in splits.items()}, "teacher_hits": teacher_hits,
         "input_shape": list(data["train"][0].shape), "source_probability_stage": "raw_pre_KG_projection"}), flush=True)

@@ -16,17 +16,19 @@ The student backbone is [OpenGVLab/InternVL3_5-2B-HF](https://huggingface.co/Ope
 
 ## Evaluation
 
-The repository includes de-identified evaluation images, labels, ThyQC checkpoints, and the cached student probabilities required by GT-QDM. Run the evaluation with:
+Evaluation uses the released GT-QDM checkpoints and user-supplied labels and student probability sequences. Place the files in a local private directory or pass their locations explicitly. Fetch the checkpoints with `git lfs pull`.
 
 ```bash
-python code/evaluate_thyqc.py --all-seeds
+python code/evaluate_thyqc.py --all-seeds \
+  --features-dir data/private/evaluation \
+  --labels data/private/evaluation/labels.csv
 ```
 
-Predictions and task-level metrics are written to `results/evaluation/`.
+`run_inference.sh` accepts the same arguments. Predictions and task-level metrics default to `results/evaluation/`. A [synthetic example](data/synthetic/README.md) exercises the same file interfaces.
 
 ## Data format
 
-The released evaluation data are in `data/anonymized_test/`. Training manifests use JSONL records containing input paths, five task labels, data split, and label source. Teacher knowledge packages contain five-task probabilities and short task-wise rationales.
+Provide clinical data, manifests, teacher knowledge and per-sample probability files locally. See [Data Use](DATA_USE.md) for paths and schemas.
 
 ## Training
 
@@ -35,12 +37,18 @@ The released evaluation data are in `data/anonymized_test/`. Training manifests 
 ```bash
 python code/train_g2d_uot_thyqc_20260919.py \
   --model-path OpenGVLab/InternVL3_5-2B-HF \
-  --manifest <manifest.jsonl> \
-  --teacher-jsonl <teacher_package.jsonl> \
+  --manifest data/private/manifest.jsonl \
+  --teacher-jsonl data/private/teacher_labels.jsonl \
+  --teacher-rationale-jsonl data/private/teacher_rationales.jsonl \
+  --semantic-cost-mode probability \
   --out-dir outputs/seed42/stage1 \
   --seed 42 \
   --validation-only
 ```
+
+The main settings are `--semantic-context-weight 2.0` and `--semantic-rationale-weight 1.0`. Each task's generated explanation is encoded with the frozen InternVL language token embeddings and contributes to the cost rows for that task. Use the original probability export in `--teacher-jsonl` to retain its confidence fields. A single file containing both probabilities and explanations can also be supplied to `--teacher-jsonl`.
+
+Add `--semantic-cost-only` to the stage 1 command to build `semantic_cost_bank_probability_rationale_v2.pt` without training. Use a fresh output directory to preserve previous runs. The cache manifest must cover every sample in the GT-QDM manifest, using matching sample identifiers. For distinct manifests, run the cache-only command with the GT-QDM manifest. Older caches require regeneration. The `fixed_jaccard` mode is available for the fixed-cost ablation.
 
 ### 2. Probability cache
 
@@ -48,7 +56,7 @@ python code/train_g2d_uot_thyqc_20260919.py \
 python code/build_g2d_gt_qdm_prob_cache_20260919.py \
   --model-path OpenGVLab/InternVL3_5-2B-HF \
   --checkpoint outputs/seed42/stage1/best_trainable_state.pt \
-  --manifest <manifest.jsonl> \
+  --manifest data/private/manifest.jsonl \
   --out outputs/seed42/student_image_prob_cache.jsonl \
   --seed 42
 ```
@@ -57,15 +65,17 @@ python code/build_g2d_gt_qdm_prob_cache_20260919.py \
 
 ```bash
 python code/train_g2d_uot_gt_qdm_seed42_20260919.py \
-  --manifest <manifest.jsonl> \
+  --manifest data/private/manifest.jsonl \
   --prob-cache outputs/seed42/student_image_prob_cache.jsonl \
-  --teacher-jsonl <teacher_package.jsonl> \
+  --teacher-jsonl data/private/teacher_labels.jsonl \
+  --semantic-cost-mode bank \
+  --semantic-cost-bank outputs/seed42/stage1/semantic_cost_bank_probability_rationale_v2.pt \
   --out-dir outputs/seed42/gt_qdm \
   --seed 42 \
   --validation-only
 ```
 
-Use seeds `41`, `42`, and `43` for the multi-seed experiment.
+Use seeds `41`, `42`, and `43` for the multi-seed experiment. The public configuration templates illustrate the cache settings. The released historical weights and aggregate metrics retain their original values.
 
 ## Model weights
 

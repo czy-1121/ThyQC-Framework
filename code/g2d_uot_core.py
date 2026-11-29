@@ -1,6 +1,9 @@
 """Small, dependency-light G2D-UOT primitives used by ThyQC training."""
 from __future__ import annotations
 
+from pathlib import Path
+from pickle import UnpicklingError
+from tempfile import NamedTemporaryFile
 from typing import Mapping, Sequence
 
 import torch
@@ -124,6 +127,7 @@ def contextual_semantic_cost(
     contexts: torch.Tensor,
     *,
     context_weight: float = 0.5,
+    source_offsets: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Return per-sample cosine costs between rationale atoms and prototypes.
 
@@ -137,9 +141,12 @@ def contextual_semantic_cost(
         contexts = contexts.unsqueeze(1).expand(-1, q.shape[0], -1)
     if contexts.shape[1:] != q.shape:
         raise ValueError("context atom count/embedding dimension mismatch")
-    source_atoms = torch.nn.functional.normalize(
-        q.unsqueeze(0) + float(context_weight) * contexts.float(), dim=-1
-    )
+    source_atoms = q.unsqueeze(0) + float(context_weight) * contexts.float()
+    if source_offsets is not None:
+        if source_offsets.shape != source_atoms.shape:
+            raise ValueError("source offsets must match the contextual state embeddings")
+        source_atoms = source_atoms + source_offsets
+    source_atoms = torch.nn.functional.normalize(source_atoms, dim=-1)
     return (1.0 - torch.einsum("bjd,kd->bjk", source_atoms, q)).clamp(0.0, 2.0)
 
 
@@ -148,13 +155,14 @@ def probability_conditioned_semantic_cost(
     teacher_mass: torch.Tensor,
     *,
     context_weight: float = 2.0,
+    rationale_embeddings: torch.Tensor | None = None,
+    rationale_weight: float = 1.0,
 ) -> torch.Tensor:
     """Build sample-specific semantic geometry from the full teacher belief.
 
-    Each class prototype is a short structured-rationale embedding.  Their
-    teacher-probability-weighted barycentre therefore retains uncertainty that
-    an argmax rationale string discards, while remaining a semantic cost rather
-    than an additional probability loss.
+    rationale_embeddings [B,K,D] holds the teacher explanation for each
+    state's task. Each explanation offset uses its state's within-task
+    probability. Only the prototype context normalizes mass across tasks.
     """
     if prototypes.ndim != 2 or teacher_mass.ndim != 2:
         raise ValueError("prototypes [K,D] and teacher_mass [B,K] required")
@@ -162,11 +170,95 @@ def probability_conditioned_semantic_cost(
         raise ValueError("teacher mass and prototype count mismatch")
     q = torch.nn.functional.normalize(prototypes.float(), dim=-1)
     mass = teacher_mass.float().clamp_min(0.0)
-    mass = mass / mass.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-    semantic_context = mass @ q
+    normalized_mass = mass / mass.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    semantic_context = normalized_mass @ q
+    source_offsets = None
+    if rationale_embeddings is not None and rationale_weight != 0.0:
+        expected = (*teacher_mass.shape, prototypes.shape[-1])
+        if rationale_embeddings.shape != expected:
+            raise ValueError(f"rationale embeddings must have shape {expected}")
+        rationale = torch.nn.functional.normalize(rationale_embeddings.float(), dim=-1)
+        source_offsets = float(rationale_weight) * mass.unsqueeze(-1) * rationale
     return contextual_semantic_cost(
-        q, semantic_context, context_weight=context_weight
+        q, semantic_context, context_weight=context_weight, source_offsets=source_offsets
     )
+
+
+SEMANTIC_COST_BANK_FILENAME = "semantic_cost_bank_probability_rationale_v2.pt"
+
+
+def semantic_cost_bank_metadata(tasks, context_weight=2.0, rationale_weight=1.0):
+    return {
+        "version": 2,
+        "mode": "probability",
+        "uses_teacher_rationales": True,
+        "context_weight": context_weight,
+        "rationale_weight": rationale_weight,
+        "task_classes": [(task, list(classes)) for task, classes in tasks.items()],
+    }
+
+
+def semantic_cost_keys(row, normalize_id):
+    return dict.fromkeys(filter(None, (
+        normalize_id(row.get(field))
+        for field in ("sample_id", "original_sample_id", "segment_id", "review_id")
+    )))
+
+
+def save_semantic_cost_bank(path, rows, tasks, normalize_id, context_weight, rationale_weight):
+    costs = {}
+    for row in rows:
+        keys = semantic_cost_keys(row, normalize_id)
+        if not keys:
+            raise ValueError("A semantic cost cache row has no sample identifiers.")
+        cost = torch.as_tensor(row["semantic_cost"])
+        for key in keys:
+            if not torch.equal(costs.setdefault(key, cost), cost):
+                raise ValueError(f"Conflicting semantic costs for identifier {key!r}.")
+    payload = {
+        "metadata": semantic_cost_bank_metadata(tasks, context_weight, rationale_weight),
+        "costs": costs,
+    }
+    with NamedTemporaryFile(dir=path.parent, delete=False) as file:
+        temporary_path = Path(file.name)
+    try:
+        torch.save(payload, temporary_path)
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def load_semantic_cost_bank(path, tasks):
+    regenerate = f"Regenerate with stage 1 --semantic-cost-mode probability --semantic-cost-only ({SEMANTIC_COST_BANK_FILENAME})."
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+    except (OSError, RuntimeError, EOFError, UnpicklingError) as exc:
+        raise ValueError(f"Cannot read semantic cost bank. {regenerate}") from exc
+    if not isinstance(payload, dict) or payload.get("metadata") != semantic_cost_bank_metadata(tasks):
+        raise ValueError(f"Incompatible semantic cost bank version, mode, weights, or task/class order. {regenerate}")
+    costs = payload.get("costs")
+    states = sum(map(len, tasks.values()))
+    if not isinstance(costs, dict) or not costs or any(
+        not isinstance(cost, torch.Tensor) or cost.shape != (states, states)
+        or not cost.is_floating_point() or not torch.isfinite(cost).all()
+        for cost in costs.values()
+    ):
+        raise ValueError(f"Semantic cost bank has invalid matrices. {regenerate}")
+    return costs
+
+
+def lookup_sample_semantic_costs(rows, costs, normalize_id):
+    matrices = []
+    for row in rows:
+        keys = semantic_cost_keys(row, normalize_id)
+        matches = [costs[key] for key in keys if key in costs]
+        if not matches or any(not torch.equal(matches[0], match) for match in matches[1:]):
+            raise ValueError(
+                f"Missing or conflicting semantic cost for identifiers {list(keys)!r}. "
+                "Regenerate the probability rationale bank with a manifest covering the GT-QDM samples."
+            )
+        matrices.append(matches[0])
+    return torch.stack(matrices)
 
 
 RATIONALE_TOKENS = {

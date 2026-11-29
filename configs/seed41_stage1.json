@@ -2,6 +2,7 @@
   "model_path": "<InternVL3.5-2B-HF>",
   "manifest": "<doctor_anchor_plus_teacher_pseudo_manifest.jsonl>",
   "teacher_jsonl": "<teacher_labels.jsonl>",
+  "teacher_rationale_jsonl": "<teacher_rationales.jsonl>",
   "prob_teacher_jsonl": "",
   "out_dir": "<output_dir>/seed41_stage1",
   "init_state": "",
@@ -23,7 +24,8 @@
   "lambda_g2d": 1.8,
   "clinical_eta": 1.0,
   "semantic_context_weight": 2.0,
-  "semantic_cost_mode": "fixed_jaccard",
+  "semantic_rationale_weight": 1.0,
+  "semantic_cost_mode": "probability",
   "temperature": 2.0,
   "uot_epsilon": 0.08,
   "uot_rho": 0.5,
@@ -40,6 +42,6 @@
   "task_count": 5,
   "prob_teacher_source": "<teacher_labels.jsonl>",
   "teacher_source_mass": "raw probabilities before consistency-graph projection",
-  "semantic_cost": "fixed_jaccard",
+  "semantic_cost": "probability",
   "uot_objective": "transport + source generalized-KL + target generalized-KL - entropy"
 }

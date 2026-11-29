@@ -1,17 +1,16 @@
 # Data Use
 
-The anonymized subset is intended for thyroid ultrasound quality-control research and framework evaluation.
+ThyQC's labels describe acquisition quality for thyroid ultrasound research. Keep clinical images, labels, case-level results, teacher outputs and caches in a local, authorized directory such as `data/private/`. The public repository contains the schema, a synthetic fixture generator, aggregate metrics and released model checkpoints.
 
-Allowed use:
+Use authorized clinical data for acquisition quality research. Patient re-identification, diagnosis, TI-RADS prediction, treatment and clinical decision-making are outside this use.
 
-- Evaluate five-task thyroid ultrasound quality-control models.
-- Compare quality-control models under the same closed vocabulary.
-- Inspect acquisition quality labels and failure modes.
+| Local input | Required fields |
+| --- | --- |
+| `data/private/manifest.jsonl` | Each row has `sample_id`, `input_paths`, `student_label` keyed by task, `student_training.split` and `label_source`. For GT-QDM, use a contact sheet followed by four ordered frames and the existing `doctor_gold` label-source prefix. |
+| `data/private/teacher_package.jsonl` | Each row has a matching `sample_id`, `segment_id` or `review_id`, per-task class probabilities in `teacher_probabilities` or `probabilities`, and nonempty `structured_rationale` text for each task. The rationale JSONL may also be supplied separately. |
+| `data/private/evaluation/labels.csv` | `anon_id` and one class label per task using the task names as column headers. |
+| `data/private/evaluation/seed{41,42,43}_public_features.jsonl` | One record per matching `anon_id`, with `token_probs` containing the contact-sheet and ordered-frame probabilities. Each token maps task name to probabilities in the training code's class order. |
 
-Not allowed:
+See [the synthetic example](data/synthetic/README.md) to generate a small package with the expected ordering and identifiers.
 
-- Patient identification or re-identification.
-- Diagnosis, TI-RADS prediction, treatment recommendation, or clinical decision-making.
-- Inferring original acquisition dates, hospital workflow, or patient-level metadata.
-
-The labels are visual acquisition quality-control labels, not diagnostic labels.
+For separate inputs, keep the original probabilities and confidence in `data/private/teacher_labels.jsonl` and write the generated `structured_rationale` records to `data/private/teacher_rationales.jsonl` with matching identifiers.

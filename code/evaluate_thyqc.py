@@ -64,10 +64,9 @@ def write_csv(path, rows, fieldnames):
         writer.writerows(rows)
 
 
-def evaluate_seed(seed, output_dir):
-    features = ROOT / "results" / "features" / f"seed{seed}_public_features.jsonl"
+def evaluate_seed(seed, output_dir, features_dir, labels):
+    features = features_dir / f"seed{seed}_public_features.jsonl"
     checkpoint = ROOT / "weights" / "thyqc" / f"seed{seed}_gt_qdm_state.pt"
-    labels = ROOT / "data" / "anonymized_test" / "labels.csv"
 
     anon_ids, inputs = load_features(features)
     y_true = load_labels(labels, anon_ids)
@@ -108,13 +107,15 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--seed", type=int, choices=(41, 42, 43))
     group.add_argument("--all-seeds", action="store_true")
+    parser.add_argument("--features-dir", type=Path, required=True)
+    parser.add_argument("--labels", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, default=ROOT / "results" / "evaluation")
     args = parser.parse_args()
 
     seeds = (41, 42, 43) if args.all_seeds or args.seed is None else (args.seed,)
     all_rows = []
     for seed in seeds:
-        rows = evaluate_seed(seed, args.output_dir)
+        rows = evaluate_seed(seed, args.output_dir, args.features_dir, args.labels)
         all_rows.extend(rows)
         mean_row = next(row for row in rows if row["task"] == "five_task_mean")
         print(json.dumps({

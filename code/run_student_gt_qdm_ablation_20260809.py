@@ -96,7 +96,7 @@ def load_teacher_probs(path):
     if not path or not Path(path).exists():
         return out
     for row in read_jsonl(path):
-        probs = row.get("probabilities") or {}
+        probs = row.get("probabilities") or row.get("teacher_probabilities") or {}
         if not probs:
             continue
         converted = {}

@@ -25,37 +25,25 @@ def argparse_defaults(path: Path):
 
 
 class ThyQCFrameworkTest(unittest.TestCase):
-    def test_anonymized_evaluation_set_is_complete(self):
-        data_root = ROOT / "data" / "anonymized_test"
-        images = sorted((data_root / "images").glob("*.jpg"))
-        frame_dirs = sorted((data_root / "ordered_frames").glob("THYQC_TEST_*"))
-        self.assertEqual(len(images), 100)
-        self.assertEqual(len(frame_dirs), 100)
-        self.assertTrue(all(len(list(path.glob("*.jpg"))) == 4 for path in frame_dirs))
-        for name in (
-            "labels.csv",
-            "manifest.jsonl",
-            "video_manifest.jsonl",
-        ):
-            self.assertTrue((data_root / name).is_file())
+    def test_public_dataset_examples_are_synthetic(self):
+        self.assertTrue((ROOT / "data" / "synthetic" / "make_fixture.py").is_file())
+        self.assertTrue((ROOT / "data" / "synthetic" / "README.md").is_file())
+        for name in ("anonymized_test", "anonymized_examples"):
+            self.assertFalse((ROOT / "data" / name).exists())
+        self.assertFalse((ROOT / "results" / "features").exists())
 
     def test_three_seed_weights_are_bundled(self):
         weight_root = ROOT / "weights" / "thyqc"
         for seed in (41, 42, 43):
             backbone = weight_root / f"seed{seed}_backbone_state.pt"
             temporal = weight_root / f"seed{seed}_gt_qdm_state.pt"
-            self.assertGreater(backbone.stat().st_size, 1_000_000)
-            self.assertGreater(temporal.stat().st_size, 10_000)
-
-    def test_evaluation_assets_cover_all_seeds(self):
-        evaluator = ROOT / "code" / "evaluate_thyqc.py"
-        self.assertTrue(evaluator.is_file())
-        for seed in (41, 42, 43):
-            features = ROOT / "results" / "features" / f"seed{seed}_public_features.jsonl"
-            self.assertTrue(features.is_file())
-            rows = [json.loads(line) for line in features.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(len(rows), 100)
-            self.assertTrue(all(len(row["token_probs"]) == 5 for row in rows))
+            for checkpoint, minimum in ((backbone, 1_000_000), (temporal, 10_000)):
+                size = checkpoint.stat().st_size
+                if size < 200:
+                    pointer = checkpoint.read_text(encoding="ascii").splitlines()
+                    self.assertEqual(pointer[0], "version https://git-lfs.github.com/spec/v1")
+                    size = int(pointer[2].split()[-1])
+                self.assertGreater(size, minimum)
 
     def test_teacher_code_is_present_without_teacher_assets(self):
         teacher_root = ROOT / "code" / "teacher"
@@ -74,14 +62,16 @@ class ThyQCFrameworkTest(unittest.TestCase):
         defaults = argparse_defaults(ROOT / "code" / "train_g2d_uot_thyqc_20260919.py")
         self.assertEqual(defaults["--lambda-prob"], 0.06)
         self.assertEqual(defaults["--lambda-g2d"], 1.8)
-        self.assertEqual(defaults["--semantic-cost-mode"], "fixed_jaccard")
+        self.assertEqual(defaults["--semantic-cost-mode"], "probability")
+        self.assertEqual(defaults["--semantic-context-weight"], 2.0)
+        self.assertEqual(defaults["--semantic-rationale-weight"], 1.0)
         self.assertEqual(defaults["--uot-loss-mode"], "transport")
 
     def test_stage2_defaults_match_reference_configuration(self):
         defaults = argparse_defaults(ROOT / "code" / "train_g2d_uot_gt_qdm_seed42_20260919.py")
         self.assertEqual(defaults["--lambda-prob"], 0.06)
         self.assertEqual(defaults["--lambda-g2d"], 1.8)
-        self.assertEqual(defaults["--semantic-cost-mode"], "fixed_jaccard")
+        self.assertEqual(defaults["--semantic-cost-mode"], "bank")
         self.assertEqual(defaults["--uot-loss-mode"], "transport")
 
     def test_seed_templates_use_same_objective(self):
@@ -89,7 +79,11 @@ class ThyQCFrameworkTest(unittest.TestCase):
             config = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(config["lambda_prob"], 0.06)
             self.assertEqual(config["lambda_g2d"], 1.8)
-            self.assertEqual(config["semantic_cost_mode"], "fixed_jaccard")
+            if path.stem.endswith("stage1"):
+                self.assertEqual(config["semantic_cost_mode"], "probability")
+            else:
+                self.assertEqual(config["semantic_cost_mode"], "bank")
+                self.assertTrue(config["semantic_cost_bank"].endswith("semantic_cost_bank_probability_rationale_v2.pt"))
             self.assertEqual(config["uot_loss_mode"], "transport")
 
     def test_readme_uses_thyqc_framework_style(self):
@@ -97,6 +91,9 @@ class ThyQCFrameworkTest(unittest.TestCase):
         self.assertIn("Official implementation", readme)
         self.assertIn("github.com/czy-1121/ThyQC-Framework.git", readme)
         self.assertIn("## Evaluation", readme)
+        self.assertIn("--semantic-cost-mode probability", readme)
+        self.assertIn("--semantic-cost-mode bank", readme)
+        self.assertNotIn("data/anonymized_test", readme)
 
     def test_generic_framework_file_names(self):
         self.assertTrue((ROOT / "code" / "evaluate_thyqc.py").is_file())

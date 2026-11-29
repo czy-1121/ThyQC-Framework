@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
@@ -28,10 +28,11 @@ legacy = clean.base
 
 from g2d_uot_core import (
     RATIONALE_TOKENS,
+    SEMANTIC_COST_BANK_FILENAME,
     clinical_relation_cost_matrix,
-    contextual_semantic_cost,
     flatten_task_probs,
     probability_conditioned_semantic_cost,
+    save_semantic_cost_bank,
     semantic_cost_matrix,
     unbalanced_sinkhorn_objective,
     unbalanced_sinkhorn_transport_discrepancy,
@@ -43,33 +44,31 @@ TASKS = clean.TASKS
 def load_teacher_rationale_bank(path):
     bank = {}
     for row in clean.read_jsonl(path):
-        prediction = row.get("raw_prediction") or {
-            task: max(row["probabilities"][task], key=row["probabilities"][task].get)
+        rationales = row.get("structured_rationale")
+        if row.get("teacher_knowledge_usable") is False or not isinstance(rationales, dict):
+            rationales = {}
+        rationales = {
+            task: rationales[task].strip()
             for task in TASKS
+            if isinstance(rationales.get(task), str) and rationales[task].strip()
         }
-        clauses = []
-        for task in TASKS:
-            label = prediction[task]
-            evidence = " ".join(sorted(RATIONALE_TOKENS[label]))
-            clauses.append(f"{task}: state={label}; rationale={evidence}")
-        text = "; ".join(clauses)
         for key in (row.get("sample_id"), row.get("segment_id"), row.get("review_id")):
             key = clean.norm_id(key)
-            if key:
-                bank[key] = text
+            if key and bank.setdefault(key, rationales) != rationales:
+                raise ValueError(f"Conflicting teacher rationales for identifier {key!r}.")
     return bank
 
 
-def rationale_lookup(row, bank, soft_targets):
-    for key in (row.get("original_sample_id"), row.get("segment_id"), row.get("review_id"), row.get("sample_id")):
-        value = bank.get(clean.norm_id(key))
-        if value:
-            return value
-    clauses = []
-    for task, labels in TASKS.items():
-        label = labels[int(np.argmax(soft_targets[task]))]
-        clauses.append(f"{task}: state={label}; rationale={' '.join(sorted(RATIONALE_TOKENS[label]))}")
-    return "; ".join(clauses)
+def rationale_lookup(row, bank):
+    rationales = clean.teacher_lookup(row, bank) or {}
+    missing = [task for task in TASKS if task not in rationales]
+    if missing:
+        sample_id = row.get("sample_id") or row.get("original_sample_id") or row.get("segment_id") or row.get("review_id")
+        raise ValueError(
+            f"Missing usable teacher rationales for sample {sample_id!r}, tasks: {', '.join(missing)}. "
+            "Provide the generated structured_rationale records in --teacher-jsonl or --teacher-rationale-jsonl."
+        )
+    return rationales
 
 
 def load_manifest_with_raw_teacher(
@@ -80,6 +79,7 @@ def load_manifest_with_raw_teacher(
     teacher_on_physician=False,
     prob_teacher_bank=None,
     prob_teacher_on_physician=False,
+    require_teacher_rationales=False,
 ):
     """Build the legacy rows while keeping teacher mass before graph projection."""
     rows = []
@@ -126,9 +126,19 @@ def load_manifest_with_raw_teacher(
                 task: clean.hard_soft(task, labels[task], 0.70) for task in TASKS
             }
         paths = row.get("input_paths") or [row.get("input_path")]
+        if require_teacher_rationales:
+            rationales = rationale_lookup(row, rationale_bank)
+            if teacher_item is None:
+                raise ValueError(f"Missing teacher probabilities for semantic cost for sample {row['sample_id']!r}.")
+            semantic_teacher_probs = teacher_item["probs"]
+        else:
+            rationales = None
+            semantic_teacher_probs = uot_targets
         rows.append({
             "review_id": row.get("review_id", ""),
             "sample_id": row["sample_id"],
+            "original_sample_id": row.get("original_sample_id"),
+            "segment_id": row.get("segment_id"),
             "case_id": row.get("case_id", ""),
             "image_path": paths[:max_images][0],
             "labels": labels,
@@ -142,9 +152,8 @@ def load_manifest_with_raw_teacher(
             "split": row.get("student_training", {}).get("split", row.get("split", "")),
             "label_source": row.get("label_source", ""),
             "soft_hit": use_teacher,
-            "rationale_text": rationale_lookup(
-                row, rationale_bank if use_teacher else {}, uot_targets
-            ),
+            "teacher_rationales": rationales,
+            "semantic_teacher_probs": semantic_teacher_probs,
         })
     return rows, soft_hits
 
@@ -176,6 +185,7 @@ class G2DCollator(legacy.Collator):
 @torch.no_grad()
 def embed_texts(model, tokenizer, texts, batch_size=64):
     embedding = model.backbone.language_model.get_input_embeddings()
+    embedding.requires_grad_(False)
     device = next(model.parameters()).device
     outputs = []
     for start in range(0, len(texts), batch_size):
@@ -188,7 +198,8 @@ def embed_texts(model, tokenizer, texts, batch_size=64):
     return torch.cat(outputs)
 
 
-def attach_sample_semantic_costs(rows, model, tokenizer, context_weight, mode):
+@torch.no_grad()
+def attach_sample_semantic_costs(rows, model, tokenizer, context_weight, mode, rationale_weight=1.0):
     prototype_texts = [
         f"{task}: state={label}; rationale={' '.join(sorted(RATIONALE_TOKENS[label]))}"
         for task, labels in TASKS.items() for label in labels
@@ -197,13 +208,28 @@ def attach_sample_semantic_costs(rows, model, tokenizer, context_weight, mode):
     if mode == "fixed_jaccard":
         costs = semantic_cost_matrix(TASKS).unsqueeze(0).expand(len(rows), -1, -1).clone()
     else:
-        teacher_mass = torch.stack([
-            torch.cat([torch.as_tensor(row["uot_targets"][task]) for task in TASKS])
-            for row in rows
-        ]).float()
-        costs = probability_conditioned_semantic_cost(
-            prototypes, teacher_mass, context_weight=context_weight
-        )
+        task_indices = [i for i, labels in enumerate(TASKS.values()) for _ in labels]
+        batches = []
+        for start in range(0, len(rows), 64):
+            batch = rows[start:start + 64]
+            teacher_mass = torch.tensor([
+                [prob for task in TASKS for prob in row["semantic_teacher_probs"][task]]
+                for row in batch
+            ], dtype=torch.float32)
+            rationale_embeddings = None
+            if rationale_weight != 0.0:
+                if not torch.isfinite(teacher_mass).all() or (teacher_mass < 0).any():
+                    raise ValueError("Semantic cost requires finite, nonnegative teacher probabilities.")
+                texts = [row["teacher_rationales"][task] for row in batch for task in TASKS]
+                text_indices = {text: i for i, text in enumerate(dict.fromkeys(texts))}
+                embeddings = embed_texts(model, tokenizer, list(text_indices))
+                by_task = embeddings[[text_indices[text] for text in texts]].reshape(len(batch), len(TASKS), -1)
+                rationale_embeddings = by_task[:, task_indices]
+            batches.append(probability_conditioned_semantic_cost(
+                prototypes, teacher_mass, context_weight=context_weight,
+                rationale_embeddings=rationale_embeddings, rationale_weight=rationale_weight,
+            ))
+        costs = torch.cat(batches)
     for row, matrix in zip(rows, costs):
         row["semantic_cost"] = matrix.numpy()
     return prototypes, costs
@@ -260,6 +286,8 @@ def run():
     ap.add_argument("--model-path", required=True)
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--teacher-jsonl", required=True)
+    ap.add_argument("--teacher-rationale-jsonl", default="",
+                    help="Generated structured-rationale package when separate from --teacher-jsonl.")
     ap.add_argument(
         "--prob-teacher-jsonl",
         default="",
@@ -287,7 +315,7 @@ def run():
         action="store_true",
         help=(
             "Keep physician labels for L_cls while using available teacher "
-            "probabilities/rationales as the L_prob and UOT source mass."
+            "probabilities as the UOT source mass."
         ),
     )
     ap.add_argument(
@@ -299,8 +327,11 @@ def run():
     ap.add_argument("--lambda-g2d", type=float, default=1.8)
     ap.add_argument("--clinical-eta", type=float, default=1.0)
     ap.add_argument("--semantic-context-weight", type=float, default=2.0)
+    ap.add_argument("--semantic-rationale-weight", type=float, default=1.0)
     ap.add_argument("--semantic-cost-mode", choices=("probability", "fixed_jaccard"),
-                    default="fixed_jaccard")
+                    default="probability")
+    ap.add_argument("--semantic-cost-only", action="store_true",
+                    help="Build the probability rationale bank and exit before training.")
     ap.add_argument("--temperature", type=float, default=2.0)
     ap.add_argument("--uot-epsilon", type=float, default=0.08)
     ap.add_argument("--uot-rho", type=float, default=0.50)
@@ -312,6 +343,11 @@ def run():
     ap.add_argument("--preserve-legacy-test-loader-rng", action="store_true",
                     help="Consume the DataLoader base-seed draw formerly caused by test evaluation, without reading test data.")
     args = ap.parse_args()
+    if not math.isfinite(args.semantic_rationale_weight) or args.semantic_rationale_weight < 0:
+        ap.error("--semantic-rationale-weight must be finite and nonnegative")
+    use_rationales = args.semantic_cost_mode == "probability" and args.semantic_rationale_weight > 0
+    if args.semantic_cost_only and not use_rationales:
+        ap.error("--semantic-cost-only requires probability mode with a positive rationale weight")
 
     legacy.set_seed(args.seed)
     out = Path(args.out_dir)
@@ -320,7 +356,10 @@ def run():
     prob_bank = clean.load_teacher_probability_bank(
         args.prob_teacher_jsonl or args.teacher_jsonl
     )
-    rationale_bank = load_teacher_rationale_bank(args.teacher_jsonl)
+    rationale_bank = (
+        load_teacher_rationale_bank(args.teacher_rationale_jsonl or args.teacher_jsonl)
+        if use_rationales else {}
+    )
     rows, soft_hits = load_manifest_with_raw_teacher(
         args.manifest,
         bank,
@@ -329,7 +368,10 @@ def run():
         teacher_on_physician=args.teacher_on_physician,
         prob_teacher_bank=prob_bank,
         prob_teacher_on_physician=args.prob_teacher_on_physician,
+        require_teacher_rationales=use_rationales,
     )
+    if not rows:
+        raise ValueError("The semantic cost manifest contains no samples.")
     split = {s: [r for r in rows if r["split"] == s] for s in ("train", "val", "test")}
     print(json.dumps({"event": "loaded_rows", "method": "g2d_uot_thyqc", "seed": args.seed,
                       "train": len(split["train"]), "val": len(split["val"]), "test": len(split["test"]),
@@ -340,18 +382,17 @@ def run():
     init_report = None
     if args.init_state:
         init_report = legacy.load_trainable_state(model, args.init_state)
-    prototypes, semantic_costs = attach_sample_semantic_costs(
+    attach_sample_semantic_costs(
         rows, model, processor.tokenizer, args.semantic_context_weight,
-        args.semantic_cost_mode
+        args.semantic_cost_mode, args.semantic_rationale_weight,
     )
-    semantic_bank = {}
-    for row in rows:
-        for key in (row.get("sample_id"), row.get("review_id")):
-            key = clean.norm_id(key)
-            if key:
-                semantic_bank[key] = torch.tensor(row["semantic_cost"])
-    torch.save({"costs": semantic_bank, "prototypes": prototypes,
-                "context_weight": args.semantic_context_weight}, out / "semantic_cost_bank.pt")
+    if use_rationales:
+        bank_path = out / SEMANTIC_COST_BANK_FILENAME
+        save_semantic_cost_bank(bank_path, rows, TASKS, clean.norm_id,
+                                args.semantic_context_weight, args.semantic_rationale_weight)
+        if args.semantic_cost_only:
+            print(json.dumps({"event": "semantic_cost_bank_saved", "path": str(bank_path)}), flush=True)
+            return
     collator = G2DCollator(processor)
     train_ds = G2DDataset(split["train"], None, args.max_num)
     val_ds = G2DDataset(split["val"], None, args.max_num)
